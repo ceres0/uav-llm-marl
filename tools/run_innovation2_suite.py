@@ -292,10 +292,58 @@ def build_preset_jobs(
     return jobs, results_root
 
 
-def is_job_completed(job):
+def get_llm_call_stats(results_root, label):
+    """Return (ok_calls, total_calls) from card/<label>/llm_profile_calls.jsonl."""
+    calls_path = os.path.join(results_root, "card", label, "llm_profile_calls.jsonl")
+    if not os.path.isfile(calls_path):
+        return 0, 0
+    ok = 0
+    total = 0
+    try:
+        with open(calls_path, "r", encoding="utf-8") as fh:
+            for line in fh:
+                line = line.strip()
+                if not line:
+                    continue
+                row = json.loads(line)
+                total += 1
+                if not row.get("error") and row.get("status", "ok") != "error":
+                    ok += 1
+    except Exception:
+        return ok, total
+    return ok, total
+
+
+def verify_llm_connectivity(env_file=None):
+    """Fail-fast live LLM preflight check before launching multi-hour LLM runs."""
+    src_dir = os.path.join(EPYMARL_ROOT, "src")
+    if src_dir not in sys.path:
+        sys.path.insert(0, src_dir)
+    from llm_marl.llm_client import OpenAICompatibleLLMClient
+    from llm_marl.llm_config import load_llm_config
+
+    cfg = load_llm_config(env_file)
+    cfg.max_retries = 1
+    cfg.timeout_seconds = min(cfg.timeout_seconds, 20)
+    cfg.max_tokens = 32
+    client = OpenAICompatibleLLMClient(cfg)
+    res = client.complete_json(
+        "Return one valid JSON object only.",
+        'Reply with {"ok": true}',
+    )
+    return {
+        "base_url": cfg.base_url,
+        "model": cfg.model,
+        "status_code": res.status_code,
+        "latency_seconds": round(float(res.latency_seconds), 3),
+    }
+
+
+def is_job_completed(job, results_root=None):
     map_dir = os.path.join(SACRED_ROOT, job["sacred_name"], job["map_name"])
     if not os.path.isdir(map_dir):
         return False
+    finished_steps = False
     for d in sorted(os.listdir(map_dir), key=lambda x: int(x) if x.isdigit() else -1, reverse=True):
         if not d.isdigit():
             continue
@@ -306,10 +354,17 @@ def is_job_completed(job):
             metrics = json.load(open(m_path, "r", encoding="utf-8"))
             steps = (metrics.get("test_battle_won_mean") or {}).get("steps") or []
             if steps and max(steps) >= 0.92 * float(job["t_max"]):
-                return True
+                finished_steps = True
+                break
         except Exception:
             continue
-    return False
+    if not finished_steps:
+        return False
+    if job.get("uses_llm") and results_root:
+        ok, total = get_llm_call_stats(results_root, job["label"])
+        if total == 0 or (ok / float(total)) < 0.5:
+            return False
+    return True
 
 
 def run_job(job, log_dir):
@@ -484,6 +539,7 @@ def main():
     parser.add_argument("--only-llm", action="store_true")
     parser.add_argument("--ablation-backbone", default="Finetuned-LPS-OA-QMIX")
     parser.add_argument("--skip-completed", action="store_true")
+    parser.add_argument("--no-llm-preflight", action="store_true")
     parser.add_argument("--concurrency", type=int, default=2)
     parser.add_argument("--summarize-only", action="store_true")
     parser.add_argument("--dry-run", action="store_true")
@@ -517,9 +573,13 @@ def main():
     )
     if args.dry_run:
         for j in jobs:
-            done = is_job_completed(j)
+            done = is_job_completed(j, results_root=results_root)
+            llm_tag = ""
+            if j["uses_llm"]:
+                ok, tot = get_llm_call_stats(results_root, j["label"])
+                llm_tag = f", llm_calls={ok}/{tot}"
             print(
-                f"  [{'DONE' if done else 'TODO'}] {j['label']} ({j['config']}, llm={j['uses_llm']})"
+                f"  [{'DONE' if done else 'TODO'}] {j['label']} ({j['config']}, llm={j['uses_llm']}{llm_tag})"
             )
         return
 
@@ -527,10 +587,27 @@ def main():
     if not args.summarize_only:
         to_run = []
         for j in jobs:
-            if args.skip_completed and is_job_completed(j):
+            if args.skip_completed and is_job_completed(j, results_root=results_root):
                 print(f"[skip] {j['label']} already completed", flush=True)
             else:
                 to_run.append(j)
+        if to_run and any(j["uses_llm"] for j in to_run) and not args.no_llm_preflight:
+            print("[preflight] Verifying live LLM endpoint connectivity...", flush=True)
+            try:
+                info = verify_llm_connectivity()
+                print(
+                    f"[preflight] OK: {info['model']} @ {info['base_url']} "
+                    f"(HTTP {info['status_code']}, {info['latency_seconds']}s)",
+                    flush=True,
+                )
+            except Exception as exc:
+                print(
+                    f"[preflight] FAILED: {exc}\n"
+                    "[preflight] Aborting before launching LLM jobs to prevent silent fallback runs.",
+                    file=sys.stderr,
+                    flush=True,
+                )
+                sys.exit(2)
         log_dir = os.path.join(results_root, "logs")
         if to_run:
             with ThreadPoolExecutor(max_workers=max(1, args.concurrency)) as pool:
@@ -551,6 +628,11 @@ def main():
             m["method"] = j["method"]
             m["seed"] = j["seed"]
             m["uses_llm"] = j["uses_llm"]
+            if j["uses_llm"]:
+                ok, tot = get_llm_call_stats(results_root, j["label"])
+                m["llm_calls_ok"] = ok
+                m["llm_calls_total"] = tot
+                m["llm_valid"] = bool(tot > 0 and (ok / float(tot)) >= 0.5)
             rows.append(m)
 
     agg = aggregate_by_method(rows)
@@ -577,12 +659,16 @@ def main():
         )
     print("\n=== Per-Run Summary ===")
     for r in compact_rows:
+        llm_str = ""
+        if r.get("uses_llm"):
+            tag = "OK" if r.get("llm_valid") else "INVALID"
+            llm_str = f" llm={r.get('llm_calls_ok',0)}/{r.get('llm_calls_total',0)}({tag})"
         print(
             f"  {r['method']:<28} s{r['seed']:<3} max={r['max_step']:<7} "
             f"peak={r['peak_wr']*100:5.1f}% fin5={r['final5_wr']*100:5.1f}% "
             f"auc={r['auc_wr']:.4f} und_fin5={r['final5_undefeated']*100:5.1f}% "
             f"t40={r['steps_to_40pct'] if r['reached_40pct'] else '-':<7} "
-            f"ret5={r['final5_return']:+6.2f}"
+            f"ret5={r['final5_return']:+6.2f}{llm_str}"
         )
     print(f"Saved summary: {out_summary}")
 
