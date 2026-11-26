@@ -213,6 +213,104 @@ def build_preset_jobs(preset, map_name="3v3", t_max=500000, seeds=None, results_
                 ]
             )
 
+    elif preset == "pilot_llm":
+        # Live-LLM experiments: Pilot B Ours-a (500k P1 sparse) + Pilot C Ours-b & B5 (600k P2 sparse)
+        pb_root = os.path.join(EPYMARL_ROOT, "results_innov2", "pilot_b")
+        p2_root = os.path.join(EPYMARL_ROOT, "results_innov2", "pilot_p2")
+        for seed in seeds:
+            pb_common = [
+                f"env_args.map_name={map_name}",
+                "env_args.reward_profile=sparse",
+                "runner=parallel",
+                "batch_size_run=4",
+                "use_rnn=True",
+                "epsilon_anneal_time=100000",
+                "t_max=500000",
+                "test_interval=25000",
+                "test_nepisode=40",
+                "log_interval=25000",
+                "runner_log_interval=25000",
+                "learner_log_interval=25000",
+                "save_model=True",
+                "save_model_final_only=True",
+                f"local_results_path={pb_root}",
+                f"seed={seed}",
+            ] + _common_p1_args(switch_interval=128)
+
+            p2_common = [
+                f"env_args.map_name={map_name}",
+                "env_args.reward_profile=sparse",
+                f"t_max={t_max}",
+                "test_interval=50000",
+                "test_nepisode=40",
+                "log_interval=50000",
+                "runner_log_interval=50000",
+                "learner_log_interval=50000",
+                "save_model=True",
+                "save_model_final_only=True",
+                f"local_results_path={p2_root}",
+                f"seed={seed}",
+                "opponent_pool.enabled=True",
+                "opponent_pool.protocol=p2",
+                "opponent_pool.snapshot_interval=100000",
+                "opponent_pool.rule_weight=0.40",
+                "opponent_pool.self_snapshot_weight=0.60",
+                "opponent_pool.other_policy_weight=0.0",
+                "opponent_pool.test_opponent_spec=rule:attack",
+            ]
+
+            jobs.extend(
+                [
+                    {
+                        "label": f"Ours_a_lps_llm_lam2_s{seed}",
+                        "config": "lps_oa_qmix",
+                        "extra": pb_common
+                        + [
+                            "name=pilotB_Ours_a_llm_lam2",
+                            f"unique_token=pilotB_Ours_a_llm_lam2_s{seed}_{map_name}",
+                            "card.opponent.profile.mode=llm",
+                            "card.opponent.profile.min_episodes=64",
+                            "card.opponent.profile.refresh_episodes=64",
+                            "card.opponent.profile.window_episodes=64",
+                            "pbrs.weights_source=llm",
+                            "pbrs.lambda0=2.0",
+                            "pbrs.decay_frac=0.6",
+                            "pbrs.eta=0.25",
+                        ],
+                    },
+                    {
+                        "label": f"P2_Finetuned_LPS_LLM_s{seed}",
+                        "config": "Finetuned-LPS-OA-QMIX",
+                        "extra": p2_common
+                        + [
+                            "name=P2_Finetuned-LPS-LLM",
+                            f"unique_token=P2_Finetuned-LPS-LLM_s{seed}_{map_name}",
+                            "card.opponent.profile.mode=llm",
+                            "card.opponent.profile.min_episodes=64",
+                            "card.opponent.profile.refresh_episodes=64",
+                            "card.opponent.profile.window_episodes=64",
+                            "pbrs.weights_source=llm",
+                            "pbrs.lambda0=4.0",
+                            "pbrs.decay_frac=0.7",
+                            "pbrs.eta=0.25",
+                        ],
+                    },
+                    {
+                        "label": f"P2_Finetuned_LLM_OA_QMIX_s{seed}",
+                        "config": "Finetuned-LLM-OA-QMIX",
+                        "extra": p2_common
+                        + [
+                            "name=P2_Finetuned-LLM-OA-QMIX",
+                            f"unique_token=P2_Finetuned-LLM-OA-QMIX_s{seed}_{map_name}",
+                            "card.opponent.profile.mode=llm",
+                            "card.opponent.profile.min_episodes=64",
+                            "card.opponent.profile.refresh_episodes=64",
+                            "card.opponent.profile.window_episodes=64",
+                        ],
+                    },
+                ]
+            )
+
     elif preset == "e2_core":
         # Plan §4 core subset: 5v5, sparse, P1, 7 methods x seeds, 2M steps
         for seed in seeds:
@@ -337,7 +435,7 @@ def summarize_sacred_metrics(sacred_root, map_name, name_prefix=""):
 
 def main():
     parser = argparse.ArgumentParser(description="Innovation 2 Experiment Suite Runner")
-    parser.add_argument("--preset", required=True, choices=["pilot_b", "pilot_p2", "e2_core"])
+    parser.add_argument("--preset", required=True, choices=["pilot_b", "pilot_p2", "pilot_llm", "e2_core"])
     parser.add_argument("--map", dest="map_name", default="3v3")
     parser.add_argument("--t-max", type=int, default=500000)
     parser.add_argument("--seeds", default="42")

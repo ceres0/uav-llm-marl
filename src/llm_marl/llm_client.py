@@ -48,7 +48,10 @@ class OpenAICompatibleLLMClient:
         if getattr(self.config, "enable_thinking", None) is not None:
             payload["enable_thinking"] = bool(self.config.enable_thinking)
         thinking_mode = (getattr(self.config, "thinking_mode", "") or "").strip().lower()
-        is_deepseek = "deepseek" in self.config.base_url.lower()
+        is_deepseek = (
+            "deepseek" in self.config.base_url.lower()
+            or "deepseek" in self.config.model.lower()
+        )
         if is_deepseek and thinking_mode in {"disabled", "enabled"}:
             payload["thinking"] = {"type": thinking_mode}
         elif is_deepseek and getattr(self.config, "enable_thinking", None) is not None:
