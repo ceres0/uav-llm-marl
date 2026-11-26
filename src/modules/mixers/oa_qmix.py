@@ -12,7 +12,10 @@ class OAQMixer(nn.Module):
         self.n_agents = args.n_agents
         self.state_dim = int(np.prod(args.state_shape))
         self.opp_profile_dim = int(getattr(args, "opp_profile_dim", 0) or 0)
-        self.critic_input_dim = self.state_dim + self.opp_profile_dim
+        self.pbrs_weight_dim = int(getattr(args, "pbrs_weight_dim", 0) or 0)
+        self.critic_input_dim = (
+            self.state_dim + self.opp_profile_dim + self.pbrs_weight_dim
+        )
         self.embed_dim = args.mixing_embed_dim
 
         if getattr(args, "hypernet_layers", 1) == 1:
@@ -44,17 +47,25 @@ class OAQMixer(nn.Module):
             nn.Linear(self.embed_dim, 1),
         )
 
-    def forward(self, agent_qs, states, opp_profile=None):
+    def forward(self, agent_qs, states, opp_profile=None, shaping_weights=None):
         bs = agent_qs.size(0)
         states = states.reshape(-1, self.state_dim)
+        parts = [states]
         if self.opp_profile_dim > 0:
             if opp_profile is None:
                 opp_profile = states.new_zeros(states.size(0), self.opp_profile_dim)
             else:
                 opp_profile = opp_profile.reshape(-1, self.opp_profile_dim)
-            critic_input = th.cat([states, opp_profile], dim=-1)
-        else:
-            critic_input = states
+            parts.append(opp_profile)
+        if self.pbrs_weight_dim > 0:
+            if shaping_weights is None:
+                shaping_weights = states.new_zeros(
+                    states.size(0), self.pbrs_weight_dim
+                )
+            else:
+                shaping_weights = shaping_weights.reshape(-1, self.pbrs_weight_dim)
+            parts.append(shaping_weights)
+        critic_input = th.cat(parts, dim=-1) if len(parts) > 1 else states
         agent_qs = agent_qs.view(-1, 1, self.n_agents)
 
         w1 = th.abs(self.hyper_w_1(critic_input))

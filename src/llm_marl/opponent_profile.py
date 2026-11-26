@@ -203,11 +203,15 @@ class OpponentProfileGenerator:
         chase = float(means.get("low_hp_chase_ratio", 0.0) or 0.0)
         switch = float(means.get("target_switch_rate", 0.0) or 0.0)
         distance = float(means.get("engage_distance_proxy", 0.0) or 0.0)
+        fire_rate = means.get("opponent_fire_rate")
+        # Non-aggressive / non-firing opponents (e.g., rule:explore, rule:random)
+        if fire_rate is not None and float(fire_rate) < 0.05:
+            return "evasive_kiting", 0.75
         if focus >= 0.6 or chase >= 0.5:
             return "aggressive_focus_fire", min(0.95, 0.5 + max(focus, chase) / 2)
         if switch >= 0.45:
             return "scattered_target_switching", min(0.9, 0.5 + switch / 2)
-        if distance >= 0.45:
+        if distance >= 0.45 or (fire_rate is not None and float(fire_rate) < 0.18 and distance >= 0.34):
             return "evasive_kiting", min(0.85, 0.45 + distance / 2)
         if any(key in means for key in FEATURE_KEYS):
             return "balanced", 0.5
@@ -223,7 +227,7 @@ class OpponentProfileGenerator:
 def counter_strategy_for(style):
     style = normalize_opponent_style(style)
     return {
-        "aggressive_focus_fire": "protect low-HP allies, counter-focus exposed enemies, avoid isolated deaths",
+        "aggressive_focus_fire": "evade incoming missiles and break enemy radar locks, counter-focus exposed enemies, avoid isolated deaths",
         "evasive_kiting": "control engage distance, avoid over-chasing, preserve formation while closing",
         "scattered_target_switching": "maintain formation cohesion and stable target focus",
         "balanced": "balance survival, focus fire, and objective progress",

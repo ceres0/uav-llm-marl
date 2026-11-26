@@ -13,6 +13,9 @@ class EpisodeRunner:
         self.args = args
         self.logger = logger
         self.card_runtime = None
+        self.opponent_pool = None
+        self.test_opponent_spec = None
+        self._active_opponent_spec = None
         self.batch_size = self.args.batch_size_run
         assert self.batch_size == 1
 
@@ -26,6 +29,7 @@ class EpisodeRunner:
             common_reward=self.args.common_reward,
             reward_scalarisation=self.args.reward_scalarisation,
             card=getattr(self.args, "card", {}),
+            pbrs=getattr(self.args, "pbrs", {}),
         )
         self.episode_limit = self.env.episode_limit
         self.t = 0
@@ -64,6 +68,10 @@ class EpisodeRunner:
     def set_card_runtime(self, card_runtime):
         self.card_runtime = card_runtime
 
+    def set_opponent_pool(self, opponent_pool, test_opponent_spec=None):
+        self.opponent_pool = opponent_pool
+        self.test_opponent_spec = test_opponent_spec
+
     def _opponent_batch_fields(self):
         if "opp_profile" not in self.batch.scheme:
             return {}
@@ -95,14 +103,30 @@ class EpisodeRunner:
             fields.update({key: [value] for key, value in labels.items()})
         return fields
 
-    def reset(self):
+    def reset(self, test_mode=False):
         self.batch = self.new_batch()
-        self.env.reset()
+        opts = None
+        if self.opponent_pool is not None:
+            if test_mode:
+                spec = self.test_opponent_spec or self.opponent_pool.default_spec
+            else:
+                spec = self.opponent_pool.sample_for_episode()
+            self._active_opponent_spec = spec
+            opts = {"opponent_spec": spec}
+        if opts is not None:
+            try:
+                self.env.reset(options=opts)
+            except TypeError:
+                self.env.reset()
+        else:
+            self.env.reset()
         self.t = 0
 
     def run(self, test_mode=False):
-        self.reset()
+        self.reset(test_mode=test_mode)
         if self.card_runtime is not None:
+            if hasattr(self.card_runtime, "set_t_env"):
+                self.card_runtime.set_t_env(self.t_env)
             current_card_context = self.env.get_card_context()
             self.card_runtime.start_episode(
                 env_id=0,
@@ -119,6 +143,7 @@ class EpisodeRunner:
         else:
             episode_return = np.zeros(self.args.n_agents)
         self.mac.init_hidden(batch_size=self.batch_size)
+        include_phi = "phi" in self.batch.scheme
 
         while not terminated:
             pre_transition_data = {
@@ -126,6 +151,8 @@ class EpisodeRunner:
                 "avail_actions": [self.env.get_avail_actions()],
                 "obs": [self.env.get_obs()],
             }
+            if include_phi:
+                pre_transition_data["phi"] = [self.env.get_potential()]
             pre_transition_data.update(self._opponent_batch_fields())
 
             self.batch.update(pre_transition_data, ts=self.t)
@@ -169,12 +196,20 @@ class EpisodeRunner:
 
         if self.card_runtime is not None:
             self.card_runtime.finish_episode(0, env_info)
+        if self.opponent_pool is not None and not test_mode:
+            self.opponent_pool.record_outcome(
+                self._active_opponent_spec,
+                battle_won=env_info.get("battle_won", 0),
+                battle_draw=env_info.get("battle_draw", 0),
+            )
 
         last_data = {
             "state": [self.env.get_state()],
             "avail_actions": [self.env.get_avail_actions()],
             "obs": [self.env.get_obs()],
         }
+        if include_phi:
+            last_data["phi"] = [self.env.get_potential()]
         last_data.update(self._opponent_batch_fields())
         if test_mode and self.args.render:
             print(f"Episode return: {episode_return}")

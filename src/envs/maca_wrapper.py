@@ -3,6 +3,9 @@ import os
 import sys
 import numpy as np
 
+from .maca_codec import SideCodec
+from .maca_policy_opponent import PolicyOpponent, parse_opponent_spec
+from .maca_potential import compute_maca_potential, default_formation_distance
 from .multiagentenv import MultiAgentEnv
 
 
@@ -55,14 +58,16 @@ class MaCAWrapper(MultiAgentEnv):
     EPyMARL MultiAgentEnv wrapper for the MaCA UAV combat arena.
 
     Controls Side 1 (Red) with MARL agents against Side 2 (Blue) controlled by
-    MaCA's rule-based opponent (`airc_homo_rule`). Supports both cooperative
-    common-reward algorithms (QMIX, VDN, COMA, QTRAN) and individual-reward
-    algorithms (MAPPO, IPPO, MAA2C, IA2C, IQL).
+    either MaCA's rule-based opponent (`rule:<name>`) or a frozen neural policy
+    checkpoint (`policy:<path>[@<step>]`) via symmetric x-axis mirroring (M0).
+
+    Also supports CTDE 4-D tactical potential phi(s) (M1) and selectable reward
+    profiles (`default` | `sparse` | `terminal_only`) (M6).
     """
 
-    OWN_FEAT_DIM = 14
-    ALLY_FEAT_DIM = 10
-    ENEMY_FEAT_DIM = 13
+    OWN_FEAT_DIM = SideCodec.OWN_FEAT_DIM
+    ALLY_FEAT_DIM = SideCodec.ALLY_FEAT_DIM
+    ENEMY_FEAT_DIM = SideCodec.ENEMY_FEAT_DIM
     STATE_UNIT_DIM = 10
 
     def __init__(
@@ -72,10 +77,15 @@ class MaCAWrapper(MultiAgentEnv):
         time_limit=None,
         maca_path=None,
         opponent_policy="attack",
+        opponent_spec=None,
+        opponent_epsilon=0.0,
+        opponent_mid_switch_step=0,
+        opponent_mid_switch_spec="",
         n_move_dirs=8,
         random_pos=False,
         mask_invalid_attacks=True,
         obs_share_radar=True,
+        reward_profile="default",
         reward_scale=True,
         reward_scale_rate=20.0,
         reward_negative_scale=0.5,
@@ -84,6 +94,14 @@ class MaCAWrapper(MultiAgentEnv):
         common_reward=True,
         reward_scalarisation="sum",
         render=False,
+        potential_mode="revised",
+        potential_d_opt=110.0,
+        potential_sigma_d=40.0,
+        potential_d_safe=180.0,
+        potential_d_coll=10.0,
+        potential_d_form=None,
+        potential_sigma_f=40.0,
+        potential_awacs_safe_dist=400.0,
         **kwargs,
     ):
         self.maca_root = _find_maca_root(maca_path)
@@ -96,16 +114,24 @@ class MaCAWrapper(MultiAgentEnv):
         import world.config as maca_config
         import world.position_calc as position_calc
         from agent.airc_homo_rule.agent import Agent as RuleOpponent
-        from obs_construct.airc_homo_rule.construct import ObsConstruct as RuleObsConstruct
+        from obs_construct.airc_homo_rule.construct import (
+            ObsConstruct as RuleObsConstruct,
+        )
 
         self._maca_config = maca_config
         self._position_calc = position_calc
+        self._RuleOpponentCls = RuleOpponent
+        self._RuleObsConstructCls = RuleObsConstruct
 
         resolved_name = MAP_ALIASES.get(str(map_name), str(map_name))
         if resolved_name.endswith(".map") and os.path.exists(resolved_name):
             self.map_path = os.path.abspath(resolved_name)
         else:
-            fname = resolved_name if resolved_name.endswith(".map") else f"{resolved_name}.map"
+            fname = (
+                resolved_name
+                if resolved_name.endswith(".map")
+                else f"{resolved_name}.map"
+            )
             self.map_path = os.path.join(self.maca_root, "maps", fname)
         if not os.path.exists(self.map_path):
             raise FileNotFoundError(f"MaCA map file not found: {self.map_path}")
@@ -116,11 +142,18 @@ class MaCAWrapper(MultiAgentEnv):
         self.render_flag = bool(render)
         self.n_move_dirs = int(n_move_dirs)
         self.move_courses = [
-            int(round(360.0 * i / self.n_move_dirs)) % 360 for i in range(self.n_move_dirs)
+            int(round(360.0 * i / self.n_move_dirs)) % 360
+            for i in range(self.n_move_dirs)
         ]
         self.mask_invalid_attacks = bool(mask_invalid_attacks)
         self.obs_share_radar = bool(obs_share_radar)
 
+        self.reward_profile = str(reward_profile or "default").strip().lower()
+        if self.reward_profile not in ("default", "sparse", "terminal_only"):
+            raise ValueError(
+                f"Invalid reward_profile: {self.reward_profile} "
+                "(expected 'default', 'sparse', or 'terminal_only')"
+            )
         self.reward_scale = bool(reward_scale)
         self.reward_scale_rate = float(reward_scale_rate)
         self.reward_negative_scale = float(reward_negative_scale)
@@ -133,6 +166,27 @@ class MaCAWrapper(MultiAgentEnv):
             raise ValueError(
                 f"Invalid reward_scalarisation: {self.reward_scalarisation} (expected 'sum' or 'mean')"
             )
+
+        # Optional PBRS potential configuration (can also be provided via kwargs["pbrs"])
+        pbrs_cfg = kwargs.get("pbrs") or {}
+        self.potential_mode = str(
+            pbrs_cfg.get("phi_mode", potential_mode) or "revised"
+        )
+        self.potential_d_opt = float(pbrs_cfg.get("d_opt", potential_d_opt))
+        self.potential_sigma_d = float(pbrs_cfg.get("sigma_d", potential_sigma_d))
+        self.potential_d_safe = float(
+            pbrs_cfg.get(
+                "d_safe",
+                120.0 if self.potential_mode == "legacy" else potential_d_safe,
+            )
+        )
+        self.potential_d_coll = float(pbrs_cfg.get("d_coll", potential_d_coll))
+        raw_d_form = pbrs_cfg.get("d_form", potential_d_form)
+        self.potential_d_form = None if raw_d_form in (None, "", 0, 0.0) else float(raw_d_form)
+        self.potential_sigma_f = float(pbrs_cfg.get("sigma_f", potential_sigma_f))
+        self.potential_awacs_safe_dist = float(
+            pbrs_cfg.get("awacs_safe_dist", potential_awacs_safe_dist)
+        )
 
         # Probe map size to choose default episode_limit when time_limit is None
         from world.load_map import Map as MaCAMap
@@ -177,8 +231,6 @@ class MaCAWrapper(MultiAgentEnv):
 
         self.n_agents = self.n_ally_detectors + self.n_ally_fighters
         self.n_enemies = self.n_enemy_detectors + self.n_enemy_fighters
-
-        # Action space: [no-op] + [move_0 .. move_{M-1}] + [long_missile_0 .. N_e-1] + [short_missile_0 .. N_e-1]
         self.n_actions = 1 + self.n_move_dirs + 2 * self.n_enemies
 
         self.l_missile_range = float(self._maca_config.get_l_missile_dis())
@@ -187,27 +239,82 @@ class MaCAWrapper(MultiAgentEnv):
         self.max_s_missile = float(max(1, self._maca_config.get_s_missile_num()))
         self.max_missiles_total = self.max_l_missile + self.max_s_missile
 
-        # Opponent rule agent for Side 2 (Blue)
-        self.opponent_policy = opponent_policy
-        self._opponent_obs_builder = RuleObsConstruct(
+        # M0 symmetric codecs for Side 1 (Red, canonical) and Side 2 (Blue, mirrored)
+        self.side1_codec = SideCodec(
+            side=1,
+            mirror=False,
+            size_x=self.size_x,
+            size_y=self.size_y,
+            ally_det_props=self.ally_det_props,
+            ally_fgt_props=self.ally_fgt_props,
+            n_enemies=self.n_enemies,
+            n_move_dirs=self.n_move_dirs,
+            l_missile_range=self.l_missile_range,
+            s_missile_range=self.s_missile_range,
+            max_l_missile=self.max_l_missile,
+            max_s_missile=self.max_s_missile,
+            mask_invalid_attacks=self.mask_invalid_attacks,
+            obs_share_radar=self.obs_share_radar,
+            position_calc=self._position_calc,
+        )
+        self.side2_codec = SideCodec(
+            side=2,
+            mirror=True,
+            size_x=self.size_x,
+            size_y=self.size_y,
+            ally_det_props=self.enemy_det_props,
+            ally_fgt_props=self.enemy_fgt_props,
+            n_enemies=self.n_agents,
+            n_move_dirs=self.n_move_dirs,
+            l_missile_range=self.l_missile_range,
+            s_missile_range=self.s_missile_range,
+            max_l_missile=self.max_l_missile,
+            max_s_missile=self.max_s_missile,
+            mask_invalid_attacks=self.mask_invalid_attacks,
+            obs_share_radar=self.obs_share_radar,
+            position_calc=self._position_calc,
+        )
+
+        # Side 2 opponent controller (rule or neural policy)
+        self.opponent_epsilon = float(opponent_epsilon or 0.0)
+        self.opponent_mid_switch_step = int(opponent_mid_switch_step or 0)
+        self.opponent_mid_switch_spec = str(opponent_mid_switch_spec or "").strip()
+        self._mid_switched = False
+        self._policy_cache = {}
+        self._rule_cache = {}
+        self._opponent_obs_builder = self._RuleObsConstructCls(
             self.size_x, self.size_y, self.n_enemy_detectors, self.n_enemy_fighters
         )
-        self._opponent_agent = RuleOpponent(
-            rule_set=self.opponent_policy, seed=self._seed + 10007
+        self._opponent_kind = "rule"
+        self._opponent_agent = None
+        self._policy_opponent = None
+        self.opponent_policy = str(opponent_policy or "attack")
+        initial_spec = (
+            str(opponent_spec).strip()
+            if opponent_spec not in (None, "")
+            else f"rule:{self.opponent_policy}"
         )
-        self._opponent_agent.set_map_info(
-            self.size_x,
-            self.size_y,
-            self.n_enemy_detectors,
-            self.n_enemy_fighters,
-            enemy_total_num=self.n_agents,
+        self._base_opponent_spec = initial_spec
+        self.opponent_spec = initial_spec
+        self.set_opponent(initial_spec)
+
+        # Isolated death threshold (outside X-band mutual support / 1.5 * d_form)
+        d_form_eff = (
+            self.potential_d_form
+            if self.potential_d_form is not None
+            else default_formation_distance(self.size_y, self.n_ally_fighters)
         )
+        self._isolated_death_dist = max(180.0, 1.5 * d_form_eff)
 
         self._step_cnt = 0
         self._side1_raw = None
         self._side2_raw = None
         self._obs = None
         self._last_opp_targets = []
+        self._last_step_ally_deaths = 0
+        self._last_step_enemy_kills = 0
+        self._last_step_isolated_deaths = 0
+        self._ep_isolated_deaths = 0
 
         # Cumulative battle statistics
         self.battles_won = 0
@@ -217,189 +324,66 @@ class MaCAWrapper(MultiAgentEnv):
 
         self._refresh_raw_obs()
 
+    def set_opponent(self, spec):
+        """
+        Switch Side 2 opponent controller. Should be invoked at episode boundaries
+        (or at configured mid-episode test step for E6).
+        """
+        parsed = parse_opponent_spec(spec)
+        self.opponent_spec = parsed["raw"]
+        if parsed["kind"] == "rule":
+            rule_name = parsed["rule_set"]
+            self._opponent_kind = "rule"
+            self.opponent_policy = rule_name
+            if rule_name not in self._rule_cache:
+                agent = self._RuleOpponentCls(
+                    rule_set=rule_name, seed=self._seed + 10007
+                )
+                agent.set_map_info(
+                    self.size_x,
+                    self.size_y,
+                    self.n_enemy_detectors,
+                    self.n_enemy_fighters,
+                    enemy_total_num=self.n_agents,
+                )
+                self._rule_cache[rule_name] = agent
+            self._opponent_agent = self._rule_cache[rule_name]
+            self._policy_opponent = None
+        else:
+            self._opponent_kind = "policy"
+            self.opponent_policy = parsed["raw"]
+            cache_key = (parsed["path"], parsed["step"], parsed["epsilon"])
+            if cache_key not in self._policy_cache:
+                eps = (
+                    parsed["epsilon"]
+                    if parsed["epsilon"] is not None
+                    else self.opponent_epsilon
+                )
+                self._policy_cache[cache_key] = PolicyOpponent(
+                    parsed["path"],
+                    obs_size=self.side2_codec.get_obs_size(),
+                    n_agents=self.side2_codec.n_agents,
+                    n_actions=self.side2_codec.get_total_actions(),
+                    step=parsed["step"],
+                    epsilon=eps,
+                    seed=self._seed + 20011,
+                )
+            self._policy_opponent = self._policy_cache[cache_key]
+            self._policy_opponent.reset()
+            self._opponent_agent = None
+
     def _refresh_raw_obs(self):
         self._side1_raw, self._side2_raw = self._env.get_obs_raw()
         self._obs = self._build_all_obs()
 
     def _get_ally_units(self):
-        det_list = self._side1_raw["detector_obs_list"]
-        fgt_list = self._side1_raw["fighter_obs_list"]
-        units = []
-        for idx, d in enumerate(det_list):
-            units.append(("detector", idx, d, self.ally_det_props[idx]))
-        for idx, f in enumerate(fgt_list):
-            units.append(("fighter", idx, f, self.ally_fgt_props[idx]))
-        return units
+        return self.side1_codec._get_ally_units(self._side1_raw)
 
     def _collect_detected_enemies(self, ally_units):
-        """
-        Collect enemy detections from friendly sensors (`side1_obs_raw` only).
-        Returns:
-          team_detected: dict[enemy_id -> {'pos_x', 'pos_y', 'type'}]
-          detector_seen_ids: set of enemy_ids seen by alive friendly detectors
-        """
-        team_detected = {}
-        detector_seen_ids = set()
-
-        for u_type, _, u_obs, _ in ally_units:
-            if not u_obs["alive"]:
-                continue
-            for item in u_obs.get("r_visible_list", []):
-                eid = item["id"]
-                team_detected[eid] = item
-                if u_type == "detector" and u_obs.get("r_iswork", False):
-                    detector_seen_ids.add(eid)
-
-        for item in self._side1_raw["joint_obs_dict"].get("passive_detection_enemy_list", []):
-            eid = item["id"]
-            if eid not in team_detected:
-                team_detected[eid] = item
-
-        return team_detected, detector_seen_ids
+        return self.side1_codec._collect_detected_enemies(self._side1_raw, ally_units)
 
     def _build_all_obs(self):
-        ally_units = self._get_ally_units()
-        team_detected, _ = self._collect_detected_enemies(ally_units)
-        strike_targets = {
-            st["target_id"] for st in self._side1_raw["joint_obs_dict"].get("strike_list", [])
-        }
-
-        obs_size = self.get_obs_size()
-        all_obs = []
-
-        for agent_id, (u_type, _, u_obs, u_prop) in enumerate(ally_units):
-            if not u_obs["alive"]:
-                all_obs.append(np.zeros(obs_size, dtype=np.float32))
-                continue
-
-            feats = []
-            own_x = float(u_obs["pos_x"])
-            own_y = float(u_obs["pos_y"])
-            own_course_rad = math.radians(float(u_obs["course"]))
-            is_fighter = 1.0 if u_type == "fighter" else 0.0
-            speed_norm = float(u_prop.get("speed", 3.0)) / 5.0
-            r_work = 1.0 if u_obs.get("r_iswork", False) else 0.0
-            r_fp_norm = float(u_obs.get("r_fre_point", 0)) / 20.0
-
-            if u_type == "fighter":
-                j_work = 1.0 if u_obs.get("j_iswork", False) else 0.0
-                j_fp_norm = float(u_obs.get("j_fre_point", 0)) / 21.0
-                l_left = float(u_obs.get("l_missile_left", 0)) / self.max_l_missile
-                s_left = float(u_obs.get("s_missile_left", 0)) / self.max_s_missile
-                striking_cnt = float(len(u_obs.get("striking_list", []))) / self.max_missiles_total
-            else:
-                j_work = 0.0
-                j_fp_norm = 0.0
-                l_left = 0.0
-                s_left = 0.0
-                striking_cnt = 0.0
-
-            # 1. Own features (14 dims)
-            feats.extend(
-                [
-                    1.0,
-                    own_x / self.size_x,
-                    own_y / self.size_y,
-                    math.cos(own_course_rad),
-                    math.sin(own_course_rad),
-                    is_fighter,
-                    speed_norm,
-                    r_work,
-                    r_fp_norm,
-                    j_work,
-                    j_fp_norm,
-                    l_left,
-                    s_left,
-                    striking_cnt,
-                ]
-            )
-
-            # 2. Allied features ((n_agents - 1) * 10 dims)
-            for other_id, (o_type, _, o_obs, _) in enumerate(ally_units):
-                if other_id == agent_id:
-                    continue
-                if not o_obs["alive"]:
-                    feats.extend([0.0] * self.ALLY_FEAT_DIM)
-                    continue
-                dx = float(o_obs["pos_x"]) - own_x
-                dy = float(o_obs["pos_y"]) - own_y
-                dist = math.hypot(dx, dy)
-                bearing = math.atan2(dy, dx)
-                o_course_rad = math.radians(float(o_obs["course"]))
-                o_l = (
-                    float(o_obs.get("l_missile_left", 0)) / self.max_l_missile
-                    if o_type == "fighter"
-                    else 0.0
-                )
-                o_s = (
-                    float(o_obs.get("s_missile_left", 0)) / self.max_s_missile
-                    if o_type == "fighter"
-                    else 0.0
-                )
-                feats.extend(
-                    [
-                        1.0,
-                        dx / self.size_x,
-                        dy / self.size_y,
-                        dist / self.max_dist,
-                        math.cos(bearing),
-                        math.sin(bearing),
-                        math.cos(o_course_rad),
-                        math.sin(o_course_rad),
-                        o_l,
-                        o_s,
-                    ]
-                )
-
-            # 3. Enemy features (n_enemies * 13 dims)
-            self_visible_map = {item["id"]: item for item in u_obs.get("r_visible_list", [])}
-            self_jam_ids = {item["id"] for item in u_obs.get("j_recv_list", [])}
-
-            for k in range(self.n_enemies):
-                eid = k + 1
-                vis_self = 1.0 if (eid in self_visible_map or eid in self_jam_ids) else 0.0
-                enemy_info = (
-                    team_detected.get(eid)
-                    if self.obs_share_radar
-                    else self_visible_map.get(eid)
-                )
-                if enemy_info is None:
-                    feats.extend([0.0] * self.ENEMY_FEAT_DIM)
-                    continue
-
-                ex = float(enemy_info["pos_x"])
-                ey = float(enemy_info["pos_y"])
-                dx = ex - own_x
-                dy = ey - own_y
-                dist = math.hypot(dx, dy)
-                world_ang = math.atan2(dy, dx)
-                rel_ang = world_ang - own_course_rad
-                in_l_range = 1.0 if dist <= self.l_missile_range else 0.0
-                in_s_range = 1.0 if dist <= self.s_missile_range else 0.0
-                e_is_fighter = 1.0 if enemy_info.get("type", 1) == 1 else 0.0
-                under_strike = 1.0 if eid in strike_targets else 0.0
-
-                feats.extend(
-                    [
-                        vis_self,
-                        1.0,
-                        dx / self.size_x,
-                        dy / self.size_y,
-                        dist / self.max_dist,
-                        math.cos(world_ang),
-                        math.sin(world_ang),
-                        math.cos(rel_ang),
-                        math.sin(rel_ang),
-                        in_l_range,
-                        in_s_range,
-                        e_is_fighter,
-                        under_strike,
-                    ]
-                )
-
-            all_obs.append(np.asarray(feats, dtype=np.float32))
-
-        return all_obs
+        return self.side1_codec.build_all_obs(self._side1_raw)
 
     def get_obs(self):
         return self._obs
@@ -408,11 +392,7 @@ class MaCAWrapper(MultiAgentEnv):
         return self._obs[agent_id]
 
     def get_obs_size(self):
-        return (
-            self.OWN_FEAT_DIM
-            + max(0, self.n_agents - 1) * self.ALLY_FEAT_DIM
-            + self.n_enemies * self.ENEMY_FEAT_DIM
-        )
+        return self.side1_codec.get_obs_size()
 
     def get_state(self):
         """Global state vector for centralized training (CTDE)."""
@@ -426,12 +406,6 @@ class MaCAWrapper(MultiAgentEnv):
             )
             o_strikes_by_target[st["target_id"]] = (
                 o_strikes_by_target.get(st["target_id"], 0) + 1
-            )
-
-        e_strikes_by_target = {}
-        for st in self._side2_raw["joint_obs_dict"].get("strike_list", []):
-            e_strikes_by_target[st["target_id"]] = (
-                e_strikes_by_target.get(st["target_id"], 0) + 1
             )
 
         def _append_side_units(det_list, fgt_list, strike_count_map):
@@ -451,7 +425,8 @@ class MaCAWrapper(MultiAgentEnv):
                             0.0,
                             0.0,
                             0.0,
-                            float(strike_count_map.get(u["id"], 0)) / self.max_missiles_total,
+                            float(strike_count_map.get(u["id"], 0))
+                            / self.max_missiles_total,
                         ]
                     )
             for u in fgt_list:
@@ -470,7 +445,8 @@ class MaCAWrapper(MultiAgentEnv):
                             1.0 if u.get("j_iswork", False) else 0.0,
                             float(u.get("l_missile_left", 0)) / self.max_l_missile,
                             float(u.get("s_missile_left", 0)) / self.max_s_missile,
-                            float(strike_count_map.get(u["id"], 0)) / self.max_missiles_total,
+                            float(strike_count_map.get(u["id"], 0))
+                            / self.max_missiles_total,
                         ]
                     )
 
@@ -484,179 +460,25 @@ class MaCAWrapper(MultiAgentEnv):
             self._side2_raw["fighter_obs_list"],
             o_strikes_by_target,
         )
-        state_feats.append(float(self._step_cnt) / float(max(1, self.episode_limit)))
+        state_feats.append(
+            float(self._step_cnt) / float(max(1, self.episode_limit))
+        )
         return np.asarray(state_feats, dtype=np.float32)
 
     def get_state_size(self):
         return (self.n_agents + self.n_enemies) * self.STATE_UNIT_DIM + 1
 
     def get_avail_actions(self):
-        return [self.get_avail_agent_actions(i) for i in range(self.n_agents)]
+        return self.side1_codec.get_avail_actions(self._side1_raw)
 
     def get_avail_agent_actions(self, agent_id):
-        ally_units = self._get_ally_units()
-        u_type, _, u_obs, u_prop = ally_units[agent_id]
-
-        if not u_obs["alive"]:
-            return [1] + [0] * (self.n_actions - 1)
-
-        avail = [0] * self.n_actions
-        own_x = float(u_obs["pos_x"])
-        own_y = float(u_obs["pos_y"])
-        speed = float(u_prop.get("speed", 3.0))
-
-        # Check valid movement headings (mask moves that push out of battlefield bounds)
-        move_valid_any = False
-        for m_idx, course in enumerate(self.move_courses):
-            nx = own_x + round(math.cos(math.radians(course)) * speed)
-            ny = own_y + round(math.sin(math.radians(course)) * speed)
-            if 0.0 <= nx <= float(self.size_x) and 0.0 <= ny <= float(self.size_y):
-                avail[1 + m_idx] = 1
-                move_valid_any = True
-        if not move_valid_any:
-            for m_idx in range(self.n_move_dirs):
-                avail[1 + m_idx] = 1
-
-        if u_type != "fighter":
-            return avail
-
-        l_left = int(u_obs.get("l_missile_left", 0))
-        s_left = int(u_obs.get("s_missile_left", 0))
-        if l_left <= 0 and s_left <= 0:
-            return avail
-
-        if not self.mask_invalid_attacks:
-            for k in range(self.n_enemies):
-                if l_left > 0:
-                    avail[1 + self.n_move_dirs + k] = 1
-                if s_left > 0:
-                    avail[1 + self.n_move_dirs + self.n_enemies + k] = 1
-            return avail
-
-        # Targetable enemies: detected by own radar/jammer OR alive friendly detector radar
-        team_detected, detector_seen_ids = self._collect_detected_enemies(ally_units)
-        own_radar_map = {item["id"]: item for item in u_obs.get("r_visible_list", [])}
-        own_jam_ids = (
-            {item["id"] for item in u_obs.get("j_recv_list", [])}
-            if u_obs.get("j_iswork", False)
-            else set()
-        )
-
-        for k in range(self.n_enemies):
-            eid = k + 1
-            can_lock = (
-                (u_obs.get("r_iswork", False) and eid in own_radar_map)
-                or (eid in own_jam_ids and eid in team_detected)
-                or (eid in detector_seen_ids)
-            )
-            if not can_lock:
-                continue
-            target_info = own_radar_map.get(eid) or team_detected.get(eid)
-            if target_info is None:
-                continue
-            dist = self._position_calc.get_distance(
-                own_x, own_y, target_info["pos_x"], target_info["pos_y"]
-            )
-            if l_left > 0 and dist <= self.l_missile_range:
-                avail[1 + self.n_move_dirs + k] = 1
-            if s_left > 0 and dist <= self.s_missile_range:
-                avail[1 + self.n_move_dirs + self.n_enemies + k] = 1
-
-        return avail
+        return self.side1_codec.get_avail_agent_actions(self._side1_raw, agent_id)
 
     def get_total_actions(self):
-        return self.n_actions
+        return self.side1_codec.get_total_actions()
 
     def _decode_side1_actions(self, actions):
-        ally_units = self._get_ally_units()
-        team_detected, _ = self._collect_detected_enemies(ally_units)
-
-        det_actions = []
-        fgt_actions = []
-
-        for agent_id, act_raw in enumerate(actions):
-            act = int(act_raw)
-            u_type, _, u_obs, _ = ally_units[agent_id]
-            own_x = u_obs["pos_x"]
-            own_y = u_obs["pos_y"]
-            cur_course = int(u_obs["course"]) % 360
-
-            if not u_obs["alive"] or act == 0:
-                if u_type == "detector":
-                    det_actions.append(
-                        {"course": cur_course, "r_iswork": False, "r_fre_point": 0}
-                    )
-                else:
-                    fgt_actions.append(
-                        {
-                            "course": cur_course,
-                            "r_iswork": False,
-                            "r_fre_point": 0,
-                            "j_iswork": False,
-                            "j_fre_point": 0,
-                            "hit_target": 0,
-                            "missile_type": 0,
-                        }
-                    )
-                continue
-
-            if 1 <= act <= self.n_move_dirs:
-                chosen_course = self.move_courses[act - 1]
-                if u_type == "detector":
-                    det_actions.append(
-                        {"course": chosen_course, "r_iswork": True, "r_fre_point": 1}
-                    )
-                else:
-                    fgt_actions.append(
-                        {
-                            "course": chosen_course,
-                            "r_iswork": True,
-                            "r_fre_point": 2,
-                            "j_iswork": True,
-                            "j_fre_point": 2,
-                            "hit_target": 0,
-                            "missile_type": 0,
-                        }
-                    )
-            else:
-                att_offset = act - (1 + self.n_move_dirs)
-                if att_offset < self.n_enemies:
-                    target_id = att_offset + 1
-                    missile_type = 1
-                else:
-                    target_id = (att_offset - self.n_enemies) + 1
-                    missile_type = 2
-
-                # Steer toward target to keep radar illumination on target
-                own_radar_map = {
-                    item["id"]: item for item in u_obs.get("r_visible_list", [])
-                }
-                t_info = own_radar_map.get(target_id) or team_detected.get(target_id)
-                if t_info is not None:
-                    chosen_course = self._position_calc.angle_cal(
-                        own_x, own_y, t_info["pos_x"], t_info["pos_y"]
-                    )
-                else:
-                    chosen_course = cur_course
-
-                if u_type == "detector":
-                    det_actions.append(
-                        {"course": chosen_course, "r_iswork": True, "r_fre_point": 1}
-                    )
-                else:
-                    fgt_actions.append(
-                        {
-                            "course": chosen_course,
-                            "r_iswork": True,
-                            "r_fre_point": 2,
-                            "j_iswork": True,
-                            "j_fre_point": 2,
-                            "hit_target": target_id,
-                            "missile_type": missile_type,
-                        }
-                    )
-
-        return det_actions, fgt_actions
+        return self.side1_codec.decode_actions(self._side1_raw, actions)
 
     def _shape_value(self, val):
         v = float(val)
@@ -669,32 +491,73 @@ class MaCAWrapper(MultiAgentEnv):
             v /= self.reward_scale_rate
         return v
 
-    def step(self, actions):
-        self._step_cnt += 1
-
-        side1_det_act, side1_fgt_act = self._decode_side1_actions(actions)
-
-        opp_obs = self._opponent_obs_builder.obs_construct(self._side2_raw)
-        side2_det_act, side2_fgt_act = self._opponent_agent.get_action(
-            opp_obs, self._step_cnt
-        )
+    def _step_side2_opponent(self):
+        """Compute Side 2 detector/fighter actions and decoded opponent targets."""
+        if (
+            self.opponent_mid_switch_step > 0
+            and self.opponent_mid_switch_spec
+            and not self._mid_switched
+            and self._step_cnt >= self.opponent_mid_switch_step
+        ):
+            self._mid_switched = True
+            self.set_opponent(self.opponent_mid_switch_spec)
 
         opp_targets = []
+        if self._opponent_kind == "rule":
+            opp_obs = self._opponent_obs_builder.obs_construct(self._side2_raw)
+            side2_det_act, side2_fgt_act = self._opponent_agent.get_action(
+                opp_obs, self._step_cnt
+            )
+            for f_idx, f_act in enumerate(side2_fgt_act):
+                u_info = opp_obs.get(f_idx)
+                if not u_info or not u_info.get("alive", False):
+                    continue
+                hit_t = int(f_act.get("hit_target", 0) or 0)
+                if 1 <= hit_t <= self.n_agents:
+                    opp_targets.append(hit_t - 1)
+            return side2_det_act, side2_fgt_act, opp_targets
+
+        # Neural policy opponent in canonical mirrored frame
+        s2_obs = self.side2_codec.build_all_obs(self._side2_raw)
+        s2_avail = self.side2_codec.get_avail_actions(self._side2_raw)
+        s2_actions = self._policy_opponent.select_actions(s2_obs, s2_avail)
+        side2_det_act, side2_fgt_act = self.side2_codec.decode_actions(
+            self._side2_raw, s2_actions
+        )
+        fgt_obs_list = self._side2_raw["fighter_obs_list"]
         for f_idx, f_act in enumerate(side2_fgt_act):
-            u_info = opp_obs.get(f_idx)
-            if not u_info or not u_info.get("alive", False):
+            if f_idx >= len(fgt_obs_list) or not fgt_obs_list[f_idx]["alive"]:
                 continue
             hit_t = int(f_act.get("hit_target", 0) or 0)
             if 1 <= hit_t <= self.n_agents:
                 opp_targets.append(hit_t - 1)
-            else:
-                t_list = u_info.get("target_list") or []
-                if t_list:
-                    tid = int(t_list[0].get("id", 0) or 0)
-                    if 1 <= tid <= self.n_agents:
-                        opp_targets.append(tid - 1)
+        return side2_det_act, side2_fgt_act, opp_targets
 
-        self._env.step(side1_det_act, side1_fgt_act, side2_det_act, side2_fgt_act)
+    def _snapshot_alive_state(self):
+        a_units = (
+            self._side1_raw["detector_obs_list"]
+            + self._side1_raw["fighter_obs_list"]
+        )
+        e_units = (
+            self._side2_raw["detector_obs_list"]
+            + self._side2_raw["fighter_obs_list"]
+        )
+        a_alive = [bool(u["alive"]) for u in a_units]
+        a_pos = [(float(u["pos_x"]), float(u["pos_y"])) for u in a_units]
+        e_alive = [bool(u["alive"]) for u in e_units]
+        return a_alive, a_pos, e_alive
+
+    def step(self, actions):
+        self._step_cnt += 1
+
+        prev_a_alive, prev_a_pos, prev_e_alive = self._snapshot_alive_state()
+
+        side1_det_act, side1_fgt_act = self._decode_side1_actions(actions)
+        side2_det_act, side2_fgt_act, opp_targets = self._step_side2_opponent()
+
+        self._env.step(
+            side1_det_act, side1_fgt_act, side2_det_act, side2_fgt_act
+        )
         self._refresh_raw_obs()
 
         if not opp_targets:
@@ -703,6 +566,32 @@ class MaCAWrapper(MultiAgentEnv):
                 if 1 <= tid <= self.n_agents:
                     opp_targets.append(tid - 1)
         self._last_opp_targets = opp_targets
+
+        curr_a_alive, _, curr_e_alive = self._snapshot_alive_state()
+
+        # Compute step kills, ally deaths, and isolated deaths (for M3 & M6)
+        newly_dead_allies = [
+            i for i in range(self.n_agents) if prev_a_alive[i] and not curr_a_alive[i]
+        ]
+        newly_dead_enemies = [
+            j
+            for j in range(self.n_enemies)
+            if prev_e_alive[j] and not curr_e_alive[j]
+        ]
+        isolated_deaths = 0
+        for idx in newly_dead_allies:
+            x, y = prev_a_pos[idx]
+            other_dists = [
+                math.hypot(x - prev_a_pos[j][0], y - prev_a_pos[j][1])
+                for j in range(self.n_agents)
+                if j != idx and prev_a_alive[j]
+            ]
+            if other_dists and min(other_dists) > self._isolated_death_dist:
+                isolated_deaths += 1
+        self._last_step_ally_deaths = len(newly_dead_allies)
+        self._last_step_enemy_kills = len(newly_dead_enemies)
+        self._last_step_isolated_deaths = isolated_deaths
+        self._ep_isolated_deaths += isolated_deaths
 
         (
             o_det_rew,
@@ -713,25 +602,40 @@ class MaCAWrapper(MultiAgentEnv):
             e_game_rew,
         ) = self._env.get_reward()
 
-        raw_agent_rews = np.concatenate([o_det_rew, o_fgt_rew]).astype(np.float64)
-        shaped_agent_rews = [self._shape_value(r) for r in raw_agent_rews]
+        if self.reward_profile == "default":
+            raw_agent_rews = np.concatenate([o_det_rew, o_fgt_rew]).astype(
+                np.float64
+            )
+            shaped_agent_rews = [self._shape_value(r) for r in raw_agent_rews]
+        elif self.reward_profile == "sparse":
+            # M6: Keep only kills (+100), ally deaths (-100), and game win/loss
+            kill_shaped = self._shape_value(100.0)
+            death_shaped = self._shape_value(-100.0)
+            if self.common_reward:
+                shaped_agent_rews = (
+                    [kill_shaped] * len(newly_dead_enemies)
+                    + [death_shaped] * len(newly_dead_allies)
+                )
+            else:
+                per_agent = [0.0] * self.n_agents
+                for idx in newly_dead_allies:
+                    per_agent[idx] += death_shaped
+                if newly_dead_enemies:
+                    share = (kill_shaped * len(newly_dead_enemies)) / float(
+                        max(1, self.n_agents)
+                    )
+                    for idx in range(self.n_agents):
+                        per_agent[idx] += share
+                shaped_agent_rews = per_agent
+        else:  # terminal_only
+            shaped_agent_rews = [0.0] * self.n_agents
 
         terminated = bool(self._env.get_done())
         truncated = False
         info = {}
 
-        ally_alive = sum(
-            1
-            for u in self._side1_raw["detector_obs_list"]
-            + self._side1_raw["fighter_obs_list"]
-            if u["alive"]
-        )
-        enemy_alive = sum(
-            1
-            for u in self._side2_raw["detector_obs_list"]
-            + self._side2_raw["fighter_obs_list"]
-            if u["alive"]
-        )
+        ally_alive = sum(1 for flag in curr_a_alive if flag)
+        enemy_alive = sum(1 for flag in curr_e_alive if flag)
 
         game_bonus = 0.0
         if terminated:
@@ -744,9 +648,12 @@ class MaCAWrapper(MultiAgentEnv):
             if hit_time_limit:
                 self.timeouts += 1
 
-            info["episode_limit"] = bool(hit_time_limit and self.continuing_episode)
+            info["episode_limit"] = bool(
+                hit_time_limit and self.continuing_episode
+            )
             info["dead_allies"] = int(self.n_agents - ally_alive)
             info["dead_enemies"] = int(self.n_enemies - enemy_alive)
+            info["isolated_deaths"] = int(self._ep_isolated_deaths)
 
             if o_game_rew > e_game_rew:
                 self.battles_won += 1
@@ -779,10 +686,24 @@ class MaCAWrapper(MultiAgentEnv):
     def reset(self, seed=None, options=None):
         if seed is not None:
             self.seed(seed)
+        self._mid_switched = False
+        if isinstance(options, dict) and options.get("opponent_spec"):
+            self._base_opponent_spec = str(options["opponent_spec"])
+            self.set_opponent(self._base_opponent_spec)
+        elif self.opponent_spec != self._base_opponent_spec:
+            self.set_opponent(self._base_opponent_spec)
+
         self._step_cnt = 0
         self._last_opp_targets = []
+        self._last_step_ally_deaths = 0
+        self._last_step_enemy_kills = 0
+        self._last_step_isolated_deaths = 0
+        self._ep_isolated_deaths = 0
         self._env.reset()
-        self._opponent_agent.reset()
+        if self._opponent_agent is not None:
+            self._opponent_agent.reset()
+        if self._policy_opponent is not None:
+            self._policy_opponent.reset()
         self._refresh_raw_obs()
         return self._obs, {}
 
@@ -800,6 +721,22 @@ class MaCAWrapper(MultiAgentEnv):
     def save_replay(self):
         pass
 
+    def get_potential(self):
+        """CTDE 4-D tactical potential phi(s) in [0, 1]^4 (training-time only)."""
+        return compute_maca_potential(
+            self._side1_raw,
+            self._side2_raw,
+            size_y=self.size_y,
+            mode=self.potential_mode,
+            d_opt=self.potential_d_opt,
+            sigma_d=self.potential_sigma_d,
+            d_safe=self.potential_d_safe,
+            d_coll=self.potential_d_coll,
+            d_form=self.potential_d_form,
+            sigma_f=self.potential_sigma_f,
+            awacs_safe_dist=self.potential_awacs_safe_dist,
+        )
+
     def get_stats(self):
         return {
             "battles_won": self.battles_won,
@@ -815,20 +752,26 @@ class MaCAWrapper(MultiAgentEnv):
 
     def get_card_context(self):
         """
-        Centralized training-time combat context for OA-QMIX / LLM-OA-QMIX
-        opponent profiling (never passed to decentralized actors).
+        Centralized training-time combat context for OA-QMIX / LLM-OA-QMIX /
+        LPS-OA-QMIX (never passed to decentralized actors).
         """
         ally_units = (
-            self._side1_raw["detector_obs_list"] + self._side1_raw["fighter_obs_list"]
+            self._side1_raw["detector_obs_list"]
+            + self._side1_raw["fighter_obs_list"]
         )
         enemy_units = (
-            self._side2_raw["detector_obs_list"] + self._side2_raw["fighter_obs_list"]
+            self._side2_raw["detector_obs_list"]
+            + self._side2_raw["fighter_obs_list"]
         )
         ally_pos = [
-            (float(u["pos_x"]), float(u["pos_y"])) for u in ally_units if u["alive"]
+            (float(u["pos_x"]), float(u["pos_y"]))
+            for u in ally_units
+            if u["alive"]
         ]
         enemy_pos = [
-            (float(u["pos_x"]), float(u["pos_y"])) for u in enemy_units if u["alive"]
+            (float(u["pos_x"]), float(u["pos_y"]))
+            for u in enemy_units
+            if u["alive"]
         ]
         ally_alive = len(ally_pos)
         enemy_alive = len(enemy_pos)
@@ -856,6 +799,7 @@ class MaCAWrapper(MultiAgentEnv):
         else:
             formation_spread = 0.0
 
+        phi = self.get_potential()
         return {
             "ally_alive": float(ally_alive),
             "enemy_alive": float(enemy_alive),
@@ -866,6 +810,11 @@ class MaCAWrapper(MultiAgentEnv):
             "engage_distance": float(min(1.0, max(0.0, engage_distance))),
             "formation_spread": float(min(1.0, max(0.0, formation_spread))),
             "opponent_targets": list(self._last_opp_targets),
+            "phi": [float(v) for v in phi],
+            "ally_deaths_step": int(self._last_step_ally_deaths),
+            "enemy_kills_step": int(self._last_step_enemy_kills),
+            "isolated_deaths_step": int(self._last_step_isolated_deaths),
+            "opponent_spec": str(self.opponent_spec),
         }
 
     def get_card_env_descriptor(self):
@@ -873,6 +822,8 @@ class MaCAWrapper(MultiAgentEnv):
             "env_name": "maca",
             "map_name": str(self.map_name),
             "opponent_policy": str(self.opponent_policy),
+            "opponent_spec": str(self.opponent_spec),
+            "reward_profile": str(self.reward_profile),
             "episode_limit": int(self.episode_limit),
             "n_agents": int(self.n_agents),
             "n_enemies": int(self.n_enemies),

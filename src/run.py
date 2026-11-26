@@ -10,7 +10,9 @@ from types import SimpleNamespace as SN
 
 import torch as th
 
+from envs.maca_opponent_pool import OpponentPool
 from llm_marl.runtime import build_card_runtime
+from llm_marl.shaping_weights import ShapingWeightManager
 from controllers import REGISTRY as mac_REGISTRY
 from components.episode_buffer import ReplayBuffer
 from components.transforms import OneHot
@@ -149,6 +151,25 @@ def run_sequential(args, logger):
             profile_dim = int(profile_cfg.get("vector_dim", 8) or 8)
         args.opp_profile_dim = profile_dim if opponent_enabled else 0
 
+        pbrs_cfg = getattr(args, "pbrs", {}) or {}
+        pbrs_enabled = bool(pbrs_cfg.get("enabled", False))
+        pool_cfg = getattr(args, "opponent_pool", {}) or {}
+        pool_protocol = str(pool_cfg.get("protocol", "p0") or "p0").strip().lower()
+        pool_enabled = bool(pool_cfg.get("enabled", False)) or pool_protocol not in (
+            "p0",
+            "single",
+            "fixed",
+            "",
+        )
+        opponent_pool = None
+        if pool_enabled:
+            opponent_pool = OpponentPool(pool_cfg, seed=args.seed)
+            if hasattr(runner, "set_opponent_pool"):
+                runner.set_opponent_pool(
+                    opponent_pool,
+                    test_opponent_spec=pool_cfg.get("test_opponent_spec", "rule:attack"),
+                )
+
         # Default/Base scheme
         scheme = {
             "state": {"vshape": env_info["state_shape"]},
@@ -165,6 +186,8 @@ def run_sequential(args, logger):
             scheme["reward"] = {"vshape": (1,)}
         else:
             scheme["reward"] = {"vshape": (args.n_agents,)}
+        if pbrs_enabled:
+            scheme["phi"] = {"vshape": (4,)}
         if opponent_enabled:
             scheme["opp_profile"] = {"vshape": (profile_dim,)}
             if bool(aux_cfg.get("enabled", False)):
@@ -173,6 +196,15 @@ def run_sequential(args, logger):
                 scheme["danger_window"] = {"vshape": (1,)}
                 scheme["opp_label_mask"] = {"vshape": (3,)}
         args.oa_qmix_enabled = bool(critic_cfg.get("enabled", False)) and opponent_enabled
+        args.pbrs_weight_dim = (
+            4
+            if (
+                pbrs_enabled
+                and bool(pbrs_cfg.get("inject_weights_to_mixer", True))
+                and (args.mixer == "oa_qmix" or args.oa_qmix_enabled)
+            )
+            else 0
+        )
         args.opponent_aux_enabled = bool(aux_cfg.get("enabled", False)) and opponent_enabled
         args.opponent_aux_loss_weight = float(aux_cfg.get("loss_weight", 0.0) or 0.0)
         groups = {"agents": args.n_agents}
@@ -195,6 +227,24 @@ def run_sequential(args, logger):
 
         # Learner
         learner = le_REGISTRY[args.learner](mac, buffer.scheme, logger, args)
+        standalone_pbrs_manager = None
+        if pbrs_enabled:
+            if (
+                card_runtime is not None
+                and getattr(card_runtime, "shaping_weight_manager", None) is not None
+            ):
+                pbrs_provider = card_runtime
+            else:
+                standalone_pbrs_manager = ShapingWeightManager(
+                    pbrs_cfg,
+                    output_dir=os.path.join(
+                        args.local_results_path, "pbrs", args.unique_token
+                    ),
+                    seed=args.seed,
+                )
+                pbrs_provider = standalone_pbrs_manager
+            if hasattr(learner, "set_pbrs_weight_provider"):
+                learner.set_pbrs_weight_provider(pbrs_provider)
 
         if args.use_cuda:
             learner.cuda()
@@ -273,6 +323,12 @@ def run_sequential(args, logger):
                     )
 
         save_model_final_only = bool(getattr(args, "save_model_final_only", False))
+        last_snapshot_t = 0
+        snapshot_interval = int(pool_cfg.get("snapshot_interval", 200000) or 0)
+        last_standalone_w_ep = 0
+        standalone_w_interval = max(
+            1, int(profile_cfg.get("refresh_episodes", 128) or 128)
+        )
 
         while runner.t_env <= args.t_max:
             episode_batch = runner.run(test_mode=False)
@@ -288,6 +344,44 @@ def run_sequential(args, logger):
                     episode_sample.to(args.device)
 
                 learner.train(episode_sample, runner.t_env, episode)
+
+            if (
+                standalone_pbrs_manager is not None
+                and standalone_pbrs_manager.source == "random"
+                and episode - last_standalone_w_ep >= standalone_w_interval
+            ):
+                standalone_pbrs_manager.update(
+                    episode_count=episode, t_env=runner.t_env
+                )
+                last_standalone_w_ep = episode
+
+            if (
+                opponent_pool is not None
+                and opponent_pool.protocol in ("p2", "pfsp", "population")
+                and snapshot_interval > 0
+                and runner.t_env - last_snapshot_t >= snapshot_interval
+            ):
+                last_snapshot_t = runner.t_env
+                snap_dir = os.path.join(
+                    args.local_results_path,
+                    "snapshots",
+                    args.unique_token,
+                    str(runner.t_env),
+                )
+                os.makedirs(snap_dir, exist_ok=True)
+                mac.save_models(snap_dir)
+                opponent_pool.add_snapshot(f"policy:{snap_dir}")
+                opponent_pool.save_registry(
+                    os.path.join(
+                        args.local_results_path,
+                        "snapshots",
+                        args.unique_token,
+                        "opponent_pool_registry.json",
+                    )
+                )
+                logger.console_logger.info(
+                    f"Registered P2 self-play snapshot at t_env={runner.t_env}: {snap_dir}"
+                )
 
             if card_runtime is not None:
                 card_runtime.maybe_build_feedback_artifacts(runner.t_env)
@@ -325,6 +419,15 @@ def run_sequential(args, logger):
 
         if card_runtime is not None:
             card_runtime.build_feedback_artifacts()
+
+        if opponent_pool is not None:
+            opponent_pool.save_registry(
+                os.path.join(
+                    args.local_results_path,
+                    "opponent_pool",
+                    f"{args.unique_token}.json",
+                )
+            )
 
         if args.save_model and save_model_final_only:
             save_checkpoint(runner.t_env)

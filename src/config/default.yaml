@@ -115,3 +115,48 @@ card:
       disable_hacking_check: False
     cost_tracking:
       enabled: False
+
+# --- Innovation 2: LPS-OA-QMIX (Dynamic PBRS) options ---
+pbrs:
+  enabled: False
+  mode: "learner"            # "learner" (default, exact dynamic PBRS) or "runner" (A6 ablation)
+  clip: 0.0                  # 0.0 = no clip (default); >0 used only for runner-side A6 ablation
+  lambda0: 1.0
+  decay_frac: 0.6            # fraction of t_max for linear annealing to 0; null/0/inf disables annealing (A5)
+  weights_source: "llm"      # "llm" | "rule" | "uniform" | "random" | "fixed"
+  fixed_weights: [0.25, 0.25, 0.25, 0.25]
+  eta: 0.25                  # EMA smoothing factor (1.0 disables EMA for A4)
+  w_min: 0.05
+  w_max: 0.70
+  phi_mode: "revised"        # "revised" (MaCA soft-HP & |A_0|) or "legacy" (A9 binary & |A_t|)
+  phi_mask: [1.0, 1.0, 1.0, 1.0] # component ablation mask (A7)
+  inject_weights_to_mixer: True  # False disables w injection into OAQMixer (A8)
+  d_opt: 110.0
+  sigma_d: 40.0
+  d_safe: 180.0
+  d_coll: 10.0
+  d_form: null               # null = map-calibrated initial spacing (150 for 3v3, 133.3 for 5v5)
+  sigma_f: 40.0
+  awacs_safe_dist: 400.0
+
+# --- M4: Training Opponent Pool (P0 / P1 / P2-PFSP) ---
+opponent_pool:
+  enabled: False
+  protocol: "p0"             # "p0" (single rule) | "p1" (switching rules) | "p2" (PFSP population)
+  default_spec: "rule:attack"
+  test_opponent_spec: "rule:attack"
+  rules: ["rule:attack", "rule:random_attack", "rule:explore"]
+  holdout_rules: []
+  warmup_rules: ["rule:still", "rule:random"]
+  warmup_episodes: 0
+  switch_interval: 256
+  random_order: False
+  rule_weight: 0.30
+  self_snapshot_weight: 0.50
+  other_policy_weight: 0.20
+  other_policies: []
+  pfsp_power: 2.0
+  pfsp_floor: 0.05
+  win_rate_ema: 0.05
+  snapshot_interval: 200000
+  max_snapshots: 32

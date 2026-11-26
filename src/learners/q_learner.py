@@ -6,6 +6,7 @@ from torch.optim import Adam
 
 from components.episode_buffer import EpisodeBatch
 from components.standarize_stream import RunningMeanStd
+from learners.pbrs_utils import LearnerPBRSHelper
 from modules.critics.opponent_aux import OpponentAuxHead, masked_aux_loss
 from modules.mixers.oa_qmix import OAQMixer
 from modules.mixers.vdn import VDNMixer
@@ -70,6 +71,10 @@ class QLearner:
         if self.args.standardise_rewards:
             rew_shape = (1,) if self.args.common_reward else (self.n_agents,)
             self.rew_ms = RunningMeanStd(shape=rew_shape, device=device)
+        self.pbrs = LearnerPBRSHelper(args, device=device)
+
+    def set_pbrs_weight_provider(self, provider):
+        self.pbrs.set_weight_provider(provider)
 
     def train(self, batch: EpisodeBatch, t_env: int, episode_num: int):
         # Get the relevant quantities
@@ -83,6 +88,12 @@ class QLearner:
         if self.args.standardise_rewards:
             self.rew_ms.update(rewards)
             rewards = (rewards - self.rew_ms.mean) / th.sqrt(self.rew_ms.var)
+
+        r_pbrs, pbrs_stats = self.pbrs.compute_shaping_bonus(
+            batch, terminated, mask, t_env
+        )
+        if r_pbrs is not None:
+            rewards = rewards + r_pbrs
 
         if self.args.common_reward:
             assert (
@@ -138,12 +149,22 @@ class QLearner:
         # Mix
         if self.mixer is not None:
             if isinstance(self.mixer, OAQMixer):
+                w_mix = (
+                    self.pbrs.weights_tensor(
+                        batch.batch_size,
+                        batch["state"][:, :-1].size(1),
+                        batch["state"],
+                    )
+                    if getattr(self.mixer, "pbrs_weight_dim", 0) > 0
+                    else None
+                )
                 chosen_action_qvals = self.mixer(
                     chosen_action_qvals,
                     batch["state"][:, :-1],
                     batch["opp_profile"][:, :-1]
                     if "opp_profile" in batch.scheme
                     else None,
+                    shaping_weights=w_mix,
                 )
                 target_max_qvals = self.target_mixer(
                     target_max_qvals,
@@ -151,6 +172,7 @@ class QLearner:
                     batch["opp_profile"][:, 1:]
                     if "opp_profile" in batch.scheme
                     else None,
+                    shaping_weights=w_mix,
                 )
             else:
                 chosen_action_qvals = self.mixer(
@@ -221,6 +243,7 @@ class QLearner:
             if aux_metrics is not None:
                 for key, value in aux_metrics.items():
                     self.logger.log_stat("aux/" + key, value, t_env)
+            self.pbrs.log_stats(self.logger, pbrs_stats, t_env)
             self.logger.log_stat("grad_norm", grad_norm.item(), t_env)
             mask_elems = mask.sum().item()
             self.logger.log_stat(

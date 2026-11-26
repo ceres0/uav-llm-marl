@@ -5,10 +5,13 @@ env_args:
   time_limit: null           # null uses map-aware defaults (200 for 3v3, 250 for 5v5, 400 for 10v10)
   maca_path: null            # null auto-discovers ../MaCA or $MACA_PATH
   opponent_policy: "attack"  # "attack", "random_attack", "explore", "random", "still"
+  opponent_spec: null        # Optional: "rule:attack" or "policy:<path>[@<step>]"
+  opponent_epsilon: 0.0      # Execution epsilon for neural policy opponent
   n_move_dirs: 8             # Discrete compass headings (0..315 deg)
   random_pos: False          # Randomize initial spawn sides/positions
   mask_invalid_attacks: True # Mask out-of-range / undetected missile actions
   obs_share_radar: True      # Share friendly radar detections via datalink
+  reward_profile: "default"  # "default" | "sparse" (kills/deaths + win/loss only) | "terminal_only"
   reward_scale: True         # Scale MaCA rewards for stable value learning
   reward_scale_rate: 20.0
   reward_negative_scale: 0.5

@@ -3,6 +3,8 @@ import torch as th
 from torch.optim import Adam, RMSprop
 
 from components.episode_buffer import EpisodeBatch
+from components.standarize_stream import RunningMeanStd
+from learners.pbrs_utils import LearnerPBRSHelper
 from modules.critics.opponent_aux import OpponentAuxHead, masked_aux_loss
 from modules.mixers.nmix import Mixer
 from modules.mixers.oa_qmix import OAQMixer
@@ -93,6 +95,14 @@ class NQLearner:
             "target_update_interval",
             getattr(self.args, "target_update_interval_or_tau", 200),
         )
+        self.rew_ms = None
+        if getattr(self.args, "standardise_rewards", False):
+            rew_shape = (1,) if self.args.common_reward else (self.n_agents,)
+            self.rew_ms = RunningMeanStd(shape=rew_shape, device=self.device)
+        self.pbrs = LearnerPBRSHelper(args, device=self.device)
+
+    def set_pbrs_weight_provider(self, provider):
+        self.pbrs.set_weight_provider(provider)
 
     def train(self, batch: EpisodeBatch, t_env: int, episode_num: int):
         rewards = batch["reward"][:, :-1]
@@ -102,6 +112,16 @@ class NQLearner:
         mask[:, 1:] = mask[:, 1:] * (1 - terminated[:, :-1])
         avail_actions = batch["avail_actions"]
         has_opp_profile = "opp_profile" in batch.scheme
+
+        if self.rew_ms is not None:
+            self.rew_ms.update(rewards)
+            rewards = (rewards - self.rew_ms.mean) / th.sqrt(self.rew_ms.var)
+
+        r_pbrs, pbrs_stats = self.pbrs.compute_shaping_bonus(
+            batch, terminated, mask, t_env
+        )
+        if r_pbrs is not None:
+            rewards = rewards + r_pbrs
 
         # Online Q-values
         self.mac.agent.train()
@@ -135,11 +155,21 @@ class NQLearner:
             cur_max_actions = mac_out_detach.max(dim=3, keepdim=True)[1]
             target_max_qvals = th.gather(target_mac_out, 3, cur_max_actions).squeeze(3)
 
+            w_mix_full = (
+                self.pbrs.weights_tensor(
+                    batch.batch_size, batch["state"].size(1), batch["state"]
+                )
+                if isinstance(self.target_mixer, OAQMixer)
+                and getattr(self.target_mixer, "pbrs_weight_dim", 0) > 0
+                else None
+            )
+
             if isinstance(self.target_mixer, OAQMixer):
                 target_max_qvals = self.target_mixer(
                     target_max_qvals,
                     batch["state"],
                     batch["opp_profile"] if has_opp_profile else None,
+                    shaping_weights=w_mix_full,
                 )
             else:
                 target_max_qvals = self.target_mixer(target_max_qvals, batch["state"])
@@ -152,6 +182,7 @@ class NQLearner:
                         qvals,
                         batch["state"],
                         batch["opp_profile"] if has_opp_profile else None,
+                        shaping_weights=w_mix_full,
                     )
                 else:
                     qvals = self.target_mixer(qvals, batch["state"])
@@ -176,10 +207,14 @@ class NQLearner:
                 )
 
         if isinstance(self.mixer, OAQMixer):
+            w_mix = (
+                w_mix_full[:, :-1] if w_mix_full is not None else None
+            )
             chosen_action_qvals = self.mixer(
                 chosen_action_qvals,
                 batch["state"][:, :-1],
                 batch["opp_profile"][:, :-1] if has_opp_profile else None,
+                shaping_weights=w_mix,
             )
         else:
             chosen_action_qvals = self.mixer(chosen_action_qvals, batch["state"][:, :-1])
@@ -241,6 +276,7 @@ class NQLearner:
             if aux_metrics is not None:
                 for key, value in aux_metrics.items():
                     self.logger.log_stat("aux/" + key, value, t_env)
+            self.pbrs.log_stats(self.logger, pbrs_stats, t_env)
             self.logger.log_stat(
                 "grad_norm",
                 grad_norm.item() if hasattr(grad_norm, "item") else float(grad_norm),

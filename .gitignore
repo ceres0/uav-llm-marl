@@ -260,6 +260,7 @@ config/llm/*.secret
 
 # Experiment outputs, checkpoints, sacred logs, and plots
 results/
+results_innov2/
 
 # macOS
 .DS_Store

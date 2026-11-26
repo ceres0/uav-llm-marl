@@ -160,6 +160,18 @@ class TrajectoryStore:
                 "enemy_alive": final_context.get("enemy_alive"),
                 "ally_health_total": final_context.get("ally_health_total"),
                 "enemy_health_total": final_context.get("enemy_health_total"),
+                "ally_survival_rate": float(
+                    final_context.get("ally_health_fraction", 0.0) or 0.0
+                ),
+                "enemy_kills": int(env_info.get("dead_enemies", 0) or 0),
+                "ally_deaths": int(env_info.get("dead_allies", 0) or 0),
+                "isolated_deaths": int(env_info.get("isolated_deaths", 0) or 0),
+                "opponent_spec": str(
+                    final_context.get("opponent_spec")
+                    or (episode.get("metadata") or {}).get("opponent_spec")
+                    or (episode.get("metadata") or {}).get("opponent_policy")
+                    or ""
+                ),
                 "battle_won": bool(env_info.get("battle_won", False)),
             },
             "env_info": _to_jsonable(env_info),
@@ -229,6 +241,81 @@ class TrajectoryStore:
             return self._accumulators["all"].to_summary()
         bucket = "test" if test_mode else "train"
         return self._accumulators[bucket].to_summary()
+
+    def aggregate_friendly_casualties(self, test_mode=False, window=0):
+        source = self._test_summaries if test_mode else self._train_summaries
+        window = int(window or 0)
+        rows = source[-window:] if (window > 0 and len(source) > window) else list(source)
+        if not rows:
+            return {
+                "episodes": 0,
+                "win_rate": 0.0,
+                "ally_survival_rate_mean": 0.0,
+                "enemy_kills_mean": 0.0,
+                "ally_deaths_mean": 0.0,
+                "isolated_deaths_mean": 0.0,
+                "ep_length_mean": 0.0,
+            }
+        n = float(len(rows))
+        wins = sum(1 for r in rows if r.get("outcome") == "win")
+        surv = sum(
+            float((r.get("combat_summary") or {}).get("ally_survival_rate", 0.0) or 0.0)
+            for r in rows
+        )
+        kills = sum(
+            float((r.get("combat_summary") or {}).get("enemy_kills", 0.0) or 0.0)
+            for r in rows
+        )
+        deaths = sum(
+            float((r.get("combat_summary") or {}).get("ally_deaths", 0.0) or 0.0)
+            for r in rows
+        )
+        iso = sum(
+            float((r.get("combat_summary") or {}).get("isolated_deaths", 0.0) or 0.0)
+            for r in rows
+        )
+        ep_len = sum(float(r.get("episode_length", 0.0) or 0.0) for r in rows)
+        return {
+            "episodes": len(rows),
+            "win_rate": round(wins / n, 4),
+            "ally_survival_rate_mean": round(surv / n, 4),
+            "enemy_kills_mean": round(kills / n, 3),
+            "ally_deaths_mean": round(deaths / n, 3),
+            "isolated_deaths_mean": round(iso / n, 3),
+            "ep_length_mean": round(ep_len / n, 1),
+        }
+
+    def aggregate_feature_shift(self, test_mode=False, window=64):
+        """Compare recent window vs preceding window opponent features to expose non-stationarity."""
+        source = self._test_summaries if test_mode else self._train_summaries
+        win = max(1, int(window or 64))
+        if len(source) < win + max(4, win // 4):
+            return None
+        curr_rows = source[-win:]
+        prev_rows = source[max(0, len(source) - 2 * win) : len(source) - win]
+        if not prev_rows:
+            return None
+        curr_means = self._feature_extractor.aggregate(curr_rows).get("means", {})
+        prev_means = self._feature_extractor.aggregate(prev_rows).get("means", {})
+        keys = (
+            "focus_fire_rate",
+            "target_switch_rate",
+            "engage_distance_proxy",
+            "formation_spread_proxy",
+            "opponent_fire_rate",
+        )
+        deltas = {}
+        l1 = 0.0
+        for k in keys:
+            d = float(curr_means.get(k, 0.0)) - float(prev_means.get(k, 0.0))
+            deltas[k] = round(d, 4)
+            l1 += abs(d)
+        return {
+            "prev_episodes": len(prev_rows),
+            "curr_episodes": len(curr_rows),
+            "deltas": deltas,
+            "shift_l1": round(l1, 4),
+        }
 
     def flush_summary(self):
         self._write_opponent_feature_summary()

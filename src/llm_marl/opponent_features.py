@@ -10,6 +10,7 @@ FEATURE_KEYS = [
     "engage_distance_proxy",
     "formation_spread_proxy",
     "damage_burst_window_proxy",
+    "opponent_fire_rate",
 ]
 
 
@@ -65,6 +66,7 @@ class OpponentFeatureExtractor:
             return self._empty_features(["no_steps"])
 
         focus_events = 0
+        multi_target_events = 0
         target_events = 0
         low_hp_chase_events = 0
         low_hp_windows = 0
@@ -85,8 +87,12 @@ class OpponentFeatureExtractor:
                     counts = Counter(str(item) for item in opp_targets)
                     target, top_count = counts.most_common(1)[0]
                     target_events += 1
-                    if top_count / max(1, len(opp_targets)) >= 0.5:
-                        focus_events += 1
+                    # True focus-fire requires >=2 concurrent attacks on the same target
+                    # (single-missile steps count toward fire_rate, not spurious 100% focus fire)
+                    if len(opp_targets) >= 2:
+                        multi_target_events += 1
+                        if top_count >= 2 and (top_count / len(opp_targets)) >= 0.5:
+                            focus_events += 1
                     if previous_target is not None and target != previous_target:
                         target_switches += 1
                     previous_target = target
@@ -138,13 +144,15 @@ class OpponentFeatureExtractor:
             if damage_delta > 0:
                 damage_deltas.append(damage_delta)
 
+        focus_denom = multi_target_events if multi_target_events > 0 else max(1, target_events)
         features = {
-            "focus_fire_rate": focus_events / max(1, target_events),
+            "focus_fire_rate": focus_events / focus_denom if target_events > 0 else 0.0,
             "low_hp_chase_ratio": low_hp_chase_events / max(1, low_hp_windows),
             "target_switch_rate": target_switches / max(1, target_events - 1),
             "engage_distance_proxy": sum(distances) / len(distances) if distances else 0.0,
             "formation_spread_proxy": sum(spreads) / len(spreads) if spreads else 0.0,
             "damage_burst_window_proxy": max(damage_deltas) if damage_deltas else 0.0,
+            "opponent_fire_rate": target_events / max(1, len(steps)),
             "diagnostics": sorted(set(diagnostics)),
         }
         return features

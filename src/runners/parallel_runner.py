@@ -16,6 +16,9 @@ class ParallelRunner:
         self.logger = logger
         self.card_runtime = None
         self.card_contexts = {}
+        self.opponent_pool = None
+        self.test_opponent_spec = None
+        self._active_opponent_specs = {}
         self.batch_size = self.args.batch_size_run
         self.env_start_delay = getattr(self.args, "parallel_env_start_delay", 0.0)
         if (
@@ -47,10 +50,12 @@ class ParallelRunner:
             register_smacv2()
 
         card_cfg = getattr(self.args, "card", {}) or {}
+        pbrs_cfg = getattr(self.args, "pbrs", {}) or {}
         card_active = bool(
             card_cfg.get("enabled", False)
             or (card_cfg.get("opponent") or {}).get("enabled", False)
         )
+        pbrs_active = bool(pbrs_cfg.get("enabled", False))
 
         env_fn = env_REGISTRY[self.args.env]
         env_args = [self.args.env_args.copy() for _ in range(self.batch_size)]
@@ -59,6 +64,7 @@ class ParallelRunner:
             env_args[i]["common_reward"] = self.args.common_reward
             env_args[i]["reward_scalarisation"] = self.args.reward_scalarisation
             env_args[i]["card"] = card_cfg
+            env_args[i]["pbrs"] = pbrs_cfg
         self.ps = [
             Process(
                 target=env_worker,
@@ -70,6 +76,7 @@ class ParallelRunner:
                     self.env_reset_retries,
                     self.env_reset_retry_delay,
                     card_active,
+                    pbrs_active,
                 ),
             )
             for idx, (env_arg, worker_conn) in enumerate(
@@ -113,6 +120,10 @@ class ParallelRunner:
 
     def set_card_runtime(self, card_runtime):
         self.card_runtime = card_runtime
+
+    def set_opponent_pool(self, opponent_pool, test_opponent_spec=None):
+        self.opponent_pool = opponent_pool
+        self.test_opponent_spec = test_opponent_spec
 
     def _opponent_batch_fields(self, batch_size):
         if "opp_profile" not in self.scheme:
@@ -182,16 +193,34 @@ class ParallelRunner:
     def reset(self, test_mode=False):
         self.batch = self.new_batch()
 
-        for parent_conn in self.parent_conns:
-            parent_conn.send(("reset", None))
+        reset_options = [None for _ in range(self.batch_size)]
+        if self.opponent_pool is not None:
+            if test_mode:
+                spec = self.test_opponent_spec or self.opponent_pool.default_spec
+                reset_options = [{"opponent_spec": spec} for _ in range(self.batch_size)]
+                for idx in range(self.batch_size):
+                    self._active_opponent_specs[idx] = spec
+            else:
+                specs = self.opponent_pool.sample_batch(self.batch_size)
+                reset_options = [{"opponent_spec": s} for s in specs]
+                for idx, s in enumerate(specs):
+                    self._active_opponent_specs[idx] = s
 
+        for parent_conn, opts in zip(self.parent_conns, reset_options):
+            parent_conn.send(("reset", opts))
+
+        include_phi = "phi" in self.scheme
         pre_transition_data = {"state": [], "avail_actions": [], "obs": []}
+        if include_phi:
+            pre_transition_data["phi"] = []
         for parent_conn in self.parent_conns:
             data = parent_conn.recv()
             self._raise_worker_error(data)
             pre_transition_data["state"].append(data["state"])
             pre_transition_data["avail_actions"].append(data["avail_actions"])
             pre_transition_data["obs"].append(data["obs"])
+            if include_phi:
+                pre_transition_data["phi"].append(data["phi"])
             if self.card_runtime is not None:
                 env_idx = len(pre_transition_data["state"]) - 1
                 self.card_contexts[env_idx] = data["card_context"]
@@ -265,7 +294,13 @@ class ParallelRunner:
                         parent_conn.send(("render", None))
 
             post_transition_data = {"reward": [], "terminated": []}
+            include_phi = "phi" in self.scheme
             pre_transition_data = {"state": [], "avail_actions": [], "obs": []}
+            if include_phi:
+                pre_transition_data["phi"] = []
+
+            if self.card_runtime is not None and hasattr(self.card_runtime, "set_t_env"):
+                self.card_runtime.set_t_env(self.t_env)
 
             next_env_count = 0
             for idx, parent_conn in enumerate(self.parent_conns):
@@ -305,6 +340,12 @@ class ParallelRunner:
                         final_env_infos.append(data["info"])
                         if self.card_runtime is not None:
                             self.card_runtime.finish_episode(idx, data["info"])
+                        if self.opponent_pool is not None and not test_mode:
+                            self.opponent_pool.record_outcome(
+                                self._active_opponent_specs.get(idx),
+                                battle_won=data["info"].get("battle_won", 0),
+                                battle_draw=data["info"].get("battle_draw", 0),
+                            )
                     if data["terminated"] and not data["info"].get(
                         "episode_limit", False
                     ):
@@ -315,6 +356,8 @@ class ParallelRunner:
                     pre_transition_data["state"].append(data["state"])
                     pre_transition_data["avail_actions"].append(data["avail_actions"])
                     pre_transition_data["obs"].append(data["obs"])
+                    if include_phi:
+                        pre_transition_data["phi"].append(data["phi"])
                     next_env_count += 1
 
             self.batch.update(
@@ -426,12 +469,20 @@ def _close_env_quietly(env):
         print(f"[parallel_runner] ignoring env.close failure: {exc}", flush=True)
 
 
-def _reset_env_with_retries(env, env_fn, worker_index, reset_retries, retry_delay):
+def _reset_env_with_retries(
+    env, env_fn, worker_index, reset_retries, retry_delay, options=None
+):
     last_error = None
     max_attempts = reset_retries + 1
     for attempt in range(max_attempts):
         try:
-            env.reset()
+            if options is not None:
+                try:
+                    env.reset(options=options)
+                except TypeError:
+                    env.reset()
+            else:
+                env.reset()
             return env, None
         except Exception as exc:
             last_error = exc
@@ -499,6 +550,7 @@ def env_worker(
     reset_retries=0,
     reset_retry_delay=5.0,
     card_active=False,
+    pbrs_active=False,
 ):
     env = env_fn.x()
     first_reset = True
@@ -544,13 +596,20 @@ def env_worker(
                 }
                 if card_active:
                     payload["card_context"] = env.get_card_context()
+                if pbrs_active:
+                    payload["phi"] = env.get_potential()
                 remote.send(payload)
             elif cmd == "reset":
                 if first_reset and initial_reset_delay > 0:
                     time.sleep(worker_index * initial_reset_delay)
                 first_reset = False
                 env, reset_error = _reset_env_with_retries(
-                    env, env_fn, worker_index, reset_retries, reset_retry_delay
+                    env,
+                    env_fn,
+                    worker_index,
+                    reset_retries,
+                    reset_retry_delay,
+                    options=data if isinstance(data, dict) else None,
                 )
                 if reset_error is not None:
                     remote.send(
@@ -570,7 +629,13 @@ def env_worker(
                 if card_active:
                     payload["card_context"] = env.get_card_context()
                     payload["card_env_descriptor"] = env.get_card_env_descriptor()
+                if pbrs_active:
+                    payload["phi"] = env.get_potential()
                 remote.send(payload)
+            elif cmd == "set_opponent":
+                if hasattr(env, "set_opponent"):
+                    env.set_opponent(data)
+                remote.send({"ok": True})
             elif cmd == "close":
                 break
             elif cmd == "get_env_info":
