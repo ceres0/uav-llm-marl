@@ -72,6 +72,7 @@ pbrs:
   enabled: True
   mode: "learner"
   clip: 0.0
+  center_phi: "initial"
   lambda0: 4.0
   decay_frac: 0.6
   weights_source: "llm"

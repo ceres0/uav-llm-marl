@@ -637,6 +637,17 @@ def plot_crossplay_heatmap(report, out_png):
     plt.close(fig)
 
 
+def _normalize_competitors(competitors):
+    normalized = []
+    for entry in competitors:
+        entry = dict(entry)
+        if "kind" not in entry:
+            is_rule = str(entry.get("spec", "")).strip().startswith("rule:")
+            entry["kind"] = "rule" if is_rule else "policy"
+        normalized.append(entry)
+    return normalized
+
+
 def run_tournament(
     competitors,
     *,
@@ -651,6 +662,7 @@ def run_tournament(
     maca_path=None,
     n_boot=300,
 ):
+    competitors = _normalize_competitors(competitors)
     n = len(competitors)
     tasks = []
     task_id = 0
@@ -751,8 +763,9 @@ def run_tournament(
         other_pols = [j for j in pol_idxs if j != i]
         vs_pol = float(np.mean([score_rate[i, j] for j in other_pols])) if other_pols else float("nan")
         vs_pol_wr = float(np.mean([win_rate[i, j] for j in other_pols])) if other_pols else float("nan")
-        vs_rule = float(np.mean([score_rate[i, j] for j in rule_idxs if j != i])) if rule_idxs else float("nan")
-        vs_rule_wr = float(np.mean([win_rate[i, j] for j in rule_idxs if j != i])) if rule_idxs else float("nan")
+        other_rules = [j for j in rule_idxs if j != i]
+        vs_rule = float(np.mean([score_rate[i, j] for j in other_rules])) if other_rules else float("nan")
+        vs_rule_wr = float(np.mean([win_rate[i, j] for j in other_rules])) if other_rules else float("nan")
         vs_all = float(np.mean([score_rate[i, j] for j in range(n) if j != i])) if n > 1 else 0.5
         leaderboard.append(
             {

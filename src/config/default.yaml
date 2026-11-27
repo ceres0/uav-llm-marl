@@ -121,6 +121,7 @@ pbrs:
   enabled: False
   mode: "learner"            # "learner" (default, exact dynamic PBRS) or "runner" (A6 ablation)
   clip: 0.0                  # 0.0 = no clip (default); >0 used only for runner-side A6 ablation
+  center_phi: "none"         # "initial" subtracts the initial potential; a number subtracts a constant
   lambda0: 1.0
   decay_frac: 0.6            # fraction of t_max for linear annealing to 0; null/0/inf disables annealing (A5)
   weights_source: "llm"      # "llm" | "rule" | "uniform" | "random" | "fixed"

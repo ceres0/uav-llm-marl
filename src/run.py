@@ -429,7 +429,7 @@ def run_sequential(args, logger):
                 )
             )
 
-        if args.save_model and save_model_final_only:
+        if args.save_model and (save_model_final_only or runner.t_env > model_save_time):
             save_checkpoint(runner.t_env)
 
         logger.console_logger.info("Finished Training")

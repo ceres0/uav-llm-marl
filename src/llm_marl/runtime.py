@@ -116,6 +116,7 @@ class CardRuntime:
         self.shaping_weight_manager = None
         self._current_t_env = 0
         self._env_test_mode = {}
+        self._env_init_phi = {}
         self._latest_tpe = None
         self._latest_env_descriptor = None
         self._latest_initial_context = None
@@ -227,6 +228,10 @@ class CardRuntime:
         if not self.enabled:
             return
         self._env_test_mode[env_id] = bool(test_mode)
+        if isinstance(initial_context, dict) and "phi" in initial_context:
+            self._env_init_phi[env_id] = [float(x) for x in initial_context["phi"]]
+        else:
+            self._env_init_phi.pop(env_id, None)
         if env_id == 0:
             self._latest_env_descriptor = dict(metadata or {})
             self._latest_initial_context = dict(initial_context or {})
@@ -259,6 +264,9 @@ class CardRuntime:
                 and "phi" in pre_context
                 and "phi" in post_context
             ):
+                from learners.pbrs_utils import parse_center_phi
+
+                center_mode, center_const = parse_center_phi(self.pbrs_cfg.get("center_phi", "none"))
                 lam = compute_pbrs_lambda(
                     t_env=self._current_t_env,
                     t_max=getattr(self.args, "t_max", 2000000),
@@ -276,6 +284,14 @@ class CardRuntime:
                         w[k] * float(phi_mask[k]) * float(post_context["phi"][k])
                         for k in range(4)
                     )
+                    phi_ref = center_const
+                    if center_mode == "initial" and env_id in self._env_init_phi:
+                        phi_ref = sum(
+                            w[k] * float(phi_mask[k]) * self._env_init_phi[env_id][k]
+                            for k in range(4)
+                        )
+                    phi_pre -= phi_ref
+                    phi_post -= phi_ref
                     eff_term = bool(
                         terminated and not (env_info or {}).get("episode_limit", False)
                     )

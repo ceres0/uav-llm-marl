@@ -3,6 +3,7 @@ import glob
 import json
 import math
 import os
+import re
 import subprocess
 import sys
 import tempfile
@@ -33,7 +34,7 @@ from envs.maca_potential import (
 )
 from envs.maca_wrapper import MaCAWrapper
 from learners.nq_learner import NQLearner
-from learners.pbrs_utils import LearnerPBRSHelper
+from learners.pbrs_utils import LearnerPBRSHelper, parse_center_phi
 from learners.q_learner import QLearner
 from llm_marl.opponent_profile import OpponentProfileGenerator
 from llm_marl.runtime import CardRuntime
@@ -295,6 +296,90 @@ class Innovation2AcceptanceTest(unittest.TestCase):
         expected = -2.0 * (batch["phi"][:, 0] * w_t).sum(dim=-1)
         max_diff = float((disc_sum - expected).abs().max().item())
         self.assertLess(max_diff, 1e-5, f"Telescoping error {max_diff}")
+
+    def _centered_learner_episode(self, center_phi, lambda0):
+        batch, _, _ = self._make_dummy_batch(B=3, T=12)
+        args = SimpleNamespace(
+            gamma=0.99,
+            pbrs={
+                "enabled": True, "center_phi": center_phi, "lambda0": lambda0,
+                "decay_frac": None, "phi_mask": [1.0, 0.0, 0.5, 1.0],
+            },
+        )
+        helper = LearnerPBRSHelper(args, device="cpu")
+        w = [0.40, 0.20, 0.25, 0.15]
+        helper.set_weight_provider(SimpleNamespace(current_shaping_weights=lambda: w))
+        terminated = batch["terminated"][:, :-1].float()
+        mask = batch["filled"][:, :-1].float()
+        bonus, stats = helper.compute_shaping_bonus(batch, terminated, mask, t_env=0)
+        phi = (batch["phi"][:, :-1] * th.tensor([0.40, 0.0, 0.125, 0.15])).sum(dim=-1)
+        discounted = None
+        if bonus is not None:
+            gammas = (args.gamma ** th.arange(bonus.size(1))).view(1, -1, 1)
+            discounted = (bonus * gammas).sum(dim=1).squeeze(-1)
+        return discounted, phi, stats
+
+    def test_m2_initial_centering_telescopes_to_zero_and_preserves_lambda_zero(self):
+        discounted, phi, stats = self._centered_learner_episode("initial", 4.0)
+        self.assertLess(discounted.abs().max().item(), 1e-5)
+        self.assertAlmostEqual(stats["pbrs/phi_total_mean"], phi.mean().item(), places=6)
+        self.assertAlmostEqual(
+            stats["pbrs/phi_centered_mean"], (phi - phi[:, :1]).mean().item(), places=6,
+        )
+        bonus, _, stats = self._centered_learner_episode("initial", 0.0)
+        self.assertIsNone(bonus)
+        self.assertEqual(stats["pbrs/r_abs_mean"], 0.0)
+        self.assertIn("pbrs/phi_centered_mean", stats)
+
+    def test_m2_constant_centering_telescopes_to_minus_centered_phi0(self):
+        discounted, phi, stats = self._centered_learner_episode(0.5, 4.0)
+        expected = -4.0 * (phi[:, 0] - 0.5)
+        self.assertLess((discounted - expected).abs().max().item(), 1e-5)
+        self.assertAlmostEqual(stats["pbrs/phi_centered_mean"], (phi - 0.5).mean().item(), places=6)
+
+    def test_m2_parse_center_phi(self):
+        for mode, aliases in (
+            ("none", (None, False, "", " NONE ", "NULL", "false", "Off")),
+            ("initial", (True, "initial", "INIT", "s0", "TRUE")),
+        ):
+            for raw in aliases:
+                with self.subTest(raw=raw):
+                    self.assertEqual(parse_center_phi(raw), (mode, 0.0))
+        for raw, value in ((0, 0.0), (1, 1.0), (0.5, 0.5), (" -5e-1 ", -0.5)):
+            with self.subTest(raw=raw):
+                self.assertEqual(parse_center_phi(raw), ("const", value))
+        for raw in ("invalid", [], float("nan"), float("inf"), "-inf", 10**400):
+            with self.subTest(raw=raw), self.assertRaises(ValueError):
+                LearnerPBRSHelper(SimpleNamespace(pbrs={"center_phi": raw}), device="cpu")
+
+    def test_m2_runner_initial_centering_telescopes_to_zero(self):
+        contexts = [{"phi": phi} for phi in (
+            [0.0, 0.0, 1.0, 1.0], [0.3, 0.9, 0.8, 0.7],
+            [0.6, 0.2, 0.4, 0.5], [1.0, 0.2, 0.9, 0.8],
+        )]
+        with tempfile.TemporaryDirectory() as tmpdir:
+            args = SimpleNamespace(
+                gamma=0.97, unique_token="runner_pbrs", local_results_path=tmpdir,
+                card={"opponent": {"enabled": True}},
+                pbrs={
+                    "enabled": True, "mode": "runner", "center_phi": "initial",
+                    "lambda0": 4.0, "decay_frac": None, "clip": 0.0,
+                    "weights_source": "fixed", "fixed_weights": [0.4, 0.2, 0.25, 0.15],
+                    "phi_mask": [1.0, 0.0, 0.5, 1.0],
+                },
+            )
+            rt = CardRuntime(args, logger=None, env_info={})
+            rt.start_episode(0, {}, contexts[0], False)
+            rt.start_episode(1, {}, contexts[1], False)
+            bonuses = [
+                rt.compute_reward(0, t, [], 0.0, pre, post, t == 2, False, {})
+                for t, (pre, post) in enumerate(zip(contexts, contexts[1:]))
+            ]
+            self.assertNotEqual(bonuses[0], 0.0)  # Shaping was actually applied.
+            self.assertLess(abs(sum(args.gamma**t * r for t, r in enumerate(bonuses))), 1e-5)
+            rt.start_episode(0, {}, {}, False)
+            reward = rt.compute_reward(0, 0, [], 0.0, contexts[0], contexts[1], True, False, {})
+            self.assertAlmostEqual(reward, -4.0 * (0.25 * 0.5 + 0.15), places=6)
 
     def test_m2_lambda_zero_exact_loss_equivalence_q_and_nq_learner(self):
         batch, scheme, groups = self._make_dummy_batch(B=2, T=10)
@@ -662,6 +747,25 @@ class Innovation2AcceptanceTest(unittest.TestCase):
     # =========================================================================
     # M5: Cross-Play Evaluator (mini reproducible round-robin)
     # =========================================================================
+    def test_m5_crossplay_infers_missing_manifest_kinds(self):
+        manifest = [
+            {"name": "anchor", "spec": " rule:attack "},
+            {"name": "checkpoint", "spec": "policy:/tmp/checkpoint"},
+            {"name": "override", "spec": "rule:explore", "kind": "policy"},
+        ]
+
+        def fake_match(task):
+            return dict(task, games=1, red_wins=0, red_losses=0, draws=1)
+
+        with patch.object(crossplay, "_match_task_worker", side_effect=fake_match):
+            report = crossplay.run_tournament(manifest, workers=1, n_boot=2, include_selfplay=False)
+        rows = {row["name"]: row for row in report["leaderboard"]}
+        self.assertEqual(rows["anchor"]["kind"], "rule")
+        self.assertIsNone(rows["anchor"]["mean_score_vs_rules"])
+        for name in ("checkpoint", "override"):
+            self.assertEqual(rows[name]["kind"], "policy")
+            self.assertEqual(rows[name]["mean_score_vs_rules"], 0.5)
+
     def test_m5_crossplay_reproducible_mini_tournament(self):
         competitors = [
             {"name": "rule:attack", "kind": "rule", "spec": "rule:attack"},
@@ -748,6 +852,9 @@ class Innovation2AcceptanceTest(unittest.TestCase):
                     "batch_size=2",
                     "buffer_size=8",
                     "t_max=100",
+                    "save_model=True",
+                    "save_model_final_only=False",
+                    "save_model_interval=1000" if cfg_name == "lps_oa_qmix" else "save_model_interval=1",
                     "test_interval=50",
                     "test_nepisode=2",
                     "log_interval=50",
@@ -770,6 +877,12 @@ class Innovation2AcceptanceTest(unittest.TestCase):
                 self.assertIn("Finished Training", combined)
                 self.assertIn("pbrs/lambda", combined)
                 self.assertRegex(combined, r"critic_input_dim:\s+73\.0000")
+                saved_paths = re.findall(r"Saving models to (.+)", combined)
+                self.assertGreaterEqual(len(saved_paths), 2)
+                self.assertEqual(len(saved_paths), len(set(saved_paths)))
+                self.assertLessEqual(int(os.path.basename(saved_paths[0])), 100)
+                self.assertGreater(int(os.path.basename(saved_paths[-1])), 100)
+                self.assertTrue(os.path.isfile(os.path.join(saved_paths[-1], "agent.th")))
 
 
 if __name__ == "__main__":
