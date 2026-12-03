@@ -1,0 +1,684 @@
+"""Joint arena/opponent curriculum scheduling for MaCA training."""
+
+from collections import deque
+from dataclasses import asdict, dataclass, fields, replace
+from itertools import count
+import json
+import math
+from pathlib import Path
+import random
+from statistics import mean
+import time
+
+from envs.maca_scenario import (
+    TRAIN_ALLOWED_OPPONENT_PREFIXES,
+    TRAIN_BOUNDS,
+    ScenarioSpec,
+    clamp_train_scenario,
+    coerce_scenario_spec,
+    validate_physical,
+)
+from .llm_client import CardLLMError, OpenAICompatibleLLMClient, extract_json_payload
+from .llm_config import load_llm_config
+from .opponent_profile import STYLE_CATALOG
+
+VALID_CURRICULUM_MODES = ("off", "udr", "plr_only", "llm_acg", "llm_raw")
+_LLM_MODES = ("llm_acg", "llm_raw")
+_TRAIN_RULES = tuple(f"rule:{rule}" for rule in TRAIN_BOUNDS["rules"])
+_BOUND_KEYS = {
+    "size_x": "size",
+    "size_y": "size",
+    "random_pos_prob": "random_pos_prob",
+    **{
+        f"{side}_{dimension}": bound
+        for side in ("ally", "enemy")
+        for dimension, bound in (
+            ("speed", "speed"), ("l_missile", "l_missile"), ("s_missile", "s_missile"),
+            ("r_band", "band"), ("j_band", "band"),
+        )
+    },
+}
+
+
+@dataclass
+class CurriculumConfig:
+    enabled: bool = False
+    mode: str = "off"
+    warm_start_steps: int = 400000
+    warm_start_winrate: float = 0.40
+    collapse_pause_winrate: float = 0.20
+    update_interval_steps: int = 150000
+    anchor_weight: float = 0.35
+    plr_weight: float = 0.35
+    llm_weight: float = 0.30
+    window_episodes: int = 32
+    min_eval_episodes: int = 16
+    too_hard_winrate: float = 0.15
+    mastered_winrate: float = 0.85
+    frontier_advance_winrate: float = 0.30
+    proposals_per_update: int = 3
+    max_pool_size: int = 24
+    trust_region_size_delta: int = 100
+    trust_region_random_pos_delta: float = 0.20
+    trust_region_speed_delta: int = 1
+    trust_region_missile_delta: int = 1
+    trust_region_band_delta: int = 1
+    llm_env_file: str = "config/llm/.env.llm.local"
+    llm_model: str = ""
+    validate_llm_on_init: bool = True
+    record_calls: bool = True
+
+    @classmethod
+    def from_dict(cls, cfg: dict | None, *, fallback_llm_env_file: str = "",
+                  fallback_llm_model: str = "") -> "CurriculumConfig":
+        cfg = cfg or {}
+        values = {field.name: cfg[field.name] for field in fields(cls) if field.name in cfg}
+        values["mode"] = str(cfg.get("mode") or "off").strip().lower()
+        values["llm_env_file"] = str(
+            cfg.get("llm_env_file") or fallback_llm_env_file or cls.llm_env_file
+        ).strip()
+        values["llm_model"] = str(cfg.get("llm_model") or fallback_llm_model).strip()
+        return cls(**values)
+
+    def _max_delta(self) -> dict:
+        deltas = {
+            "size": self.trust_region_size_delta,
+            "random_pos_prob": self.trust_region_random_pos_delta,
+            "speed": self.trust_region_speed_delta,
+            "l_missile": self.trust_region_missile_delta,
+            "s_missile": self.trust_region_missile_delta,
+            "band": self.trust_region_band_delta,
+        }
+        return {dimension: deltas[bound] for dimension, bound in _BOUND_KEYS.items()}
+
+
+@dataclass(frozen=True)
+class CurriculumEntry:
+    entry_id: str
+    size_x: int = 800
+    size_y: int = 800
+    random_pos_prob: float = 0.0
+    ally_speed: int = 3
+    enemy_speed: int = 3
+    ally_l_missile: int = 2
+    ally_s_missile: int = 4
+    enemy_l_missile: int = 2
+    enemy_s_missile: int = 4
+    ally_r_band: int = 2
+    ally_j_band: int = 2
+    enemy_r_band: int = 2
+    enemy_j_band: int = 2
+    opponent_spec: str = ""
+    source: str = "anchor"
+    status: str = "active"
+    created_t_env: int = 0
+    rationale: str = ""
+
+    def arena_params(self) -> dict:
+        return {name: getattr(self, name) for name in _BOUND_KEYS}
+
+    def to_dict(self) -> dict:
+        return asdict(self)
+
+    def to_scenario_spec(self, rng: random.Random, opponent_spec: str, *,
+                         n_side1_fighters: int = 5, n_side2_fighters: int = 5) -> ScenarioSpec:
+        params = self.arena_params()
+        probability = params.pop("random_pos_prob")
+        return ScenarioSpec(
+            self.entry_id,
+            **params,
+            random_pos=probability > 0 and rng.random() < probability,
+            opponent_spec=opponent_spec or self.opponent_spec or _TRAIN_RULES[0],
+            n_side1_fighters=n_side1_fighters,
+            n_side2_fighters=n_side2_fighters,
+        )
+
+
+_SOURCE = CurriculumEntry("source")
+
+
+def _allowed_opponent(spec: str) -> bool:
+    return isinstance(spec, str) and (
+        spec in _TRAIN_RULES
+        or any(spec.startswith(prefix) and spec[len(prefix):].strip()
+               for prefix in TRAIN_ALLOWED_OPPONENT_PREFIXES)
+    )
+
+
+def zpd_regret_score(win_rate: float | None, *, status: str = "active", floor: float = 0.05) -> float:
+    score = 1.0 if win_rate is None else max(floor, 1.0 - abs(win_rate - 0.5) / 0.5)
+    return score * {"too_hard": 0.05, "mastered": 0.20}.get(status, 1.0)
+
+
+def _clip(value, low, high):
+    return min(high, max(low, value))
+
+
+def _project(entry: CurriculumEntry, limits: dict) -> tuple[CurriculumEntry, dict[str, tuple]]:
+    before = entry.arena_params()
+    values = {}
+    for name, value in before.items():
+        low, high = limits[name]
+        clipped = _clip(value, low, high)
+        if name == "random_pos_prob":
+            values[name] = round(clipped, 3)
+        else:
+            values[name] = math.floor(clipped + 0.5)
+    probability = values.pop("random_pos_prob")
+    spec = clamp_train_scenario(ScenarioSpec(entry.entry_id, **values))
+    for name in values:
+        # The train clamp snaps size to a 10-unit grid. Keep that grid inside the trust region.
+        values[name] = _clip(getattr(spec, name), *limits[name])
+    values["random_pos_prob"] = probability
+    values["opponent_spec"] = entry.opponent_spec if _allowed_opponent(entry.opponent_spec) else ""
+    before["opponent_spec"] = entry.opponent_spec
+    changes = {name: (before[name], value) for name, value in values.items() if value != before[name]}
+    return replace(entry, **values), changes
+
+
+def _train_limits() -> dict:
+    return {name: TRAIN_BOUNDS[bound] for name, bound in _BOUND_KEYS.items()}
+
+
+def _trust_limits(frontier_lo, frontier_hi, max_delta, train_limits=None) -> dict:
+    if frontier_hi is None:
+        frontier_hi = frontier_lo
+    limits = dict(train_limits) if train_limits is not None else _train_limits()
+    deltas = {**CurriculumConfig()._max_delta(), **(max_delta or {})}
+    for name, (train_lo, train_hi) in limits.items():
+        baseline = getattr(_SOURCE, name)
+        lo = _clip(frontier_lo.get(name, baseline) - deltas[name], train_lo, train_hi)
+        hi = _clip(frontier_hi.get(name, baseline) + deltas[name], train_lo, train_hi)
+        if name == "random_pos_prob":
+            limits[name] = (math.ceil(round(lo * 1000, 9)) / 1000,
+                            math.floor(round(hi * 1000, 9)) / 1000)
+        else:
+            step = TRAIN_BOUNDS["size_step"] if _BOUND_KEYS[name] == "size" else 1
+            limits[name] = (math.ceil(lo / step) * step, math.floor(hi / step) * step)
+    return limits
+
+
+def trust_region_project(entry: CurriculumEntry, frontier_lo: dict,
+                         frontier_hi: dict | None = None,
+                         max_delta: dict | None = None) -> tuple[CurriculumEntry, dict[str, tuple]]:
+    return _project(entry, _trust_limits(frontier_lo, frontier_hi, max_delta))
+
+
+@dataclass
+class _EpisodeWindow:
+    scenario_features: dict
+    outcomes: deque
+
+    @property
+    def win_rate(self):
+        return mean(row["win_rate"] for row in self.outcomes)
+
+    def summary(self):
+        return {
+            "scenario_features": self.scenario_features,
+            "episodes": len(self.outcomes),
+            **{key: round(mean(row[key] for row in self.outcomes), 4) for key in self.outcomes[0]},
+        }
+
+
+class CurriculumDesigner:
+    def __init__(self, config: CurriculumConfig | dict, *, output_dir: str | None = None,
+                 seed: int = 0, n_side1_fighters: int = 5, n_side2_fighters: int = 5,
+                 default_opponents: list[str] | tuple[str, ...] | None = None, llm_client=None,
+                 max_radar_band: int | None = None, max_band: int | None = None):
+        self.config = config if isinstance(config, CurriculumConfig) else CurriculumConfig.from_dict(config)
+        if self.config.mode not in VALID_CURRICULUM_MODES:
+            raise ValueError(f"Unknown curriculum mode {self.config.mode!r}")
+        self.mode = self.config.mode if self.config.enabled else "off"
+        self.rng = random.Random(seed)
+        self.output_dir = Path(output_dir) if output_dir else None
+        self._fighter_counts = dict(n_side1_fighters=n_side1_fighters, n_side2_fighters=n_side2_fighters)
+        self._bounds = _train_limits()
+        band_dims = ("ally_r_band", "enemy_r_band")
+        if max_band is not None:
+            band_dims += ("ally_j_band", "enemy_j_band")
+        band_cap = max_band if max_band is not None else max_radar_band
+        if band_cap is not None:
+            for name in band_dims:
+                low, high = self._bounds[name]
+                self._bounds[name] = (low, min(high, band_cap))
+        self._available_opponents = tuple(filter(_allowed_opponent, default_opponents or _TRAIN_RULES)) or _TRAIN_RULES
+        self._opp_to_anon = {}
+        self._anon_to_opp = {}
+        for spec in self._available_opponents:
+            self._opponent_slot(spec)
+        self._windows = {}
+        self._recent_sampled = deque(maxlen=64)
+        self._unlocked = False
+        self._paused_for_collapse = False
+        self._test_source_winrate = None
+        self._last_update_t_env = -1
+        self.frontier_lo = _SOURCE.arena_params()
+        self.frontier_hi = _SOURCE.arena_params()
+        self.plr_pool = {}
+        self.llm_frontier = {}
+        self._entry_serial = count(1)
+        self.reverts_count = 0
+        self.reverts_history = []
+        self.llm_calls = 0
+        self.llm_fallbacks = 0
+        self.llm_client = llm_client
+        if self.mode in _LLM_MODES and self.llm_client is None and self.config.validate_llm_on_init:
+            self.llm_client = self._build_llm_client()
+        self._call_serial = 0
+        if self.output_dir and self.config.record_calls:
+            calls_dir = self.output_dir / "curriculum_llm_calls"
+            self._call_serial = max((int(path.name[5:]) for path in calls_dir.glob("call_*")
+                                     if path.name[5:].isdigit()), default=0)
+
+    def _build_llm_client(self):
+        try:
+            cfg = load_llm_config(self.config.llm_env_file or None)
+        except (OSError, ValueError) as exc:
+            raise CardLLMError(f"Cannot load curriculum LLM configuration: {exc}") from exc
+        cfg.model = self.config.llm_model.strip() or cfg.model
+        if not cfg.base_url or "api.example.com" in cfg.base_url:
+            raise CardLLMError("LLM-ACG requires a valid LLM_BASE_URL")
+        if not cfg.model or cfg.model == "YOUR_MODEL_NAME_HERE":
+            raise CardLLMError("LLM-ACG requires a valid LLM_MODEL")
+        if cfg.provider != "ollama" and (not cfg.api_key or cfg.api_key == "YOUR_API_KEY_HERE"):
+            raise CardLLMError("LLM-ACG requires a valid LLM_API_KEY")
+        return OpenAICompatibleLLMClient(cfg)
+
+    def _opponent_slot(self, spec):
+        if spec not in self._opp_to_anon:
+            slot = f"opp_{len(self._opp_to_anon)}"
+            self._opp_to_anon[spec] = slot
+            self._anon_to_opp[slot] = spec
+        return self._opp_to_anon[spec]
+
+    def known_opponents(self) -> list[str]:
+        return list(self._opp_to_anon)
+
+    def _source_windows(self):
+        return [window for (scenario, _), window in self._windows.items() if scenario == "source"]
+
+    def anchor_winrate(self) -> float:
+        windows = self._source_windows()
+        return mean(window.win_rate for window in windows) if windows else 0.0
+
+    def is_active(self, t_env: int, *, test_source_winrate: float | None = None) -> bool:
+        if self.mode == "off":
+            return False
+        if self.mode == "llm_raw":
+            return True
+        if test_source_winrate is not None:
+            self._test_source_winrate = test_source_winrate
+        cfg = self.config
+        anchor_wr = self.anchor_winrate()
+        if not self._unlocked and t_env >= cfg.warm_start_steps:
+            self._unlocked = max(anchor_wr, test_source_winrate or 0.0) >= cfg.warm_start_winrate
+        if not self._unlocked or self.mode == "udr":
+            return self._unlocked
+        if self._paused_for_collapse:
+            self._paused_for_collapse = anchor_wr < cfg.warm_start_winrate
+        elif (max(anchor_wr, test_source_winrate or 0.0) < cfg.collapse_pause_winrate
+              and sum(len(window.outcomes) for window in self._source_windows()) >= cfg.min_eval_episodes):
+            self._paused_for_collapse = True
+        return not self._paused_for_collapse
+
+    def _random_entry(self, entry_id, limits, **metadata):
+        values = {}
+        for name, (low, high) in limits.items():
+            if name == "random_pos_prob":
+                values[name] = self.rng.uniform(low, high)
+            else:
+                step = TRAIN_BOUNDS["size_step"] if _BOUND_KEYS[name] == "size" else 1
+                values[name] = self.rng.randrange(low, high + 1, step)
+        return CurriculumEntry(entry_id, **values, **metadata)
+
+    def _trust_limits(self):
+        return _trust_limits(self.frontier_lo, self.frontier_hi, self.config._max_delta(), self._bounds)
+
+    def _random_proposals(self, t_env, number):
+        limits = self._trust_limits()
+        return [
+            self._random_entry(f"plr_{next(self._entry_serial)}", limits,
+                               source="plr_rand", created_t_env=t_env)
+            for _ in range(number)
+        ]
+
+    def _entry_windows(self, entry):
+        return [(opponent, window) for (scenario, opponent), window in self._windows.items()
+                if scenario == entry.entry_id and (not entry.opponent_spec or entry.opponent_spec == opponent)]
+
+    def _sample_pool(self, entries, default_opponent):
+        weights = []
+        for entry in entries:
+            opponent = entry.opponent_spec or default_opponent
+            window = self._windows.get((entry.entry_id, opponent))
+            win_rate = window.win_rate if window else None
+            weights.append(zpd_regret_score(win_rate, status=entry.status))
+        return self.rng.choices(entries, weights=weights)[0]
+
+    def _sample_entries(self, opponents, t_env, active):
+        if not active:
+            return [_SOURCE] * len(opponents)
+        if self.mode == "udr":
+            return [self._random_entry("udr", self._bounds, source="plr_rand") for _ in opponents]
+
+        available = set(self._available_opponents)
+        plr = [entry for entry in self.plr_pool.values() if not entry.opponent_spec or entry.opponent_spec in available]
+        llm = [entry for entry in self.llm_frontier.values() if not entry.opponent_spec or entry.opponent_spec in available]
+        if self.mode == "llm_raw":
+            return [self.rng.choice(llm) if llm else _SOURCE for _ in opponents]
+        if not plr and self.mode == "plr_only" and self.config.max_pool_size > 0:
+            plr = self._random_proposals(t_env, 1)
+            self._add_entries(self.plr_pool, plr)
+        if not plr and not llm:
+            return [_SOURCE] * len(opponents)
+
+        anchor_weight = _clip(self.config.anchor_weight, 0.0, 1.0)
+        llm_share = float(bool(llm))
+        if plr and llm:
+            total = self.config.plr_weight + self.config.llm_weight
+            llm_share = self.config.llm_weight / total if total > 0 else 0.5
+        entries = []
+        for opponent in opponents:
+            draw = self.rng.random()
+            if draw < anchor_weight:
+                entries.append(_SOURCE)
+            else:
+                plr_cutoff = 1.0 - (1.0 - anchor_weight) * llm_share
+                pool = plr if draw < plr_cutoff else llm
+                entries.append(self._sample_pool(pool, opponent))
+        return entries
+
+    def sample_batch(self, batch_size: int, t_env: int, *, opponent_pool=None,
+                     available_opponents=None) -> list[ScenarioSpec]:
+        if available_opponents is not None:
+            available = list(filter(_allowed_opponent, available_opponents))
+        elif opponent_pool is not None:
+            available = [*getattr(opponent_pool, "rules", ()),
+                         *getattr(opponent_pool, "self_snapshots", ()),
+                         *getattr(opponent_pool, "other_policies", ())]
+        else:
+            available = list(filter(_allowed_opponent, self.known_opponents()))
+        if opponent_pool is not None:
+            opponents = opponent_pool.sample_batch(batch_size)
+            if available_opponents is None:
+                available = [*available, *opponents]
+        else:
+            opponents = [self.rng.choice(available or _TRAIN_RULES) for _ in range(batch_size)]
+        self._available_opponents = tuple(dict.fromkeys(filter(_allowed_opponent, available))) or _TRAIN_RULES
+        for opponent in self._available_opponents:
+            self._opponent_slot(opponent)
+
+        active = self.is_active(t_env, test_source_winrate=self._test_source_winrate)
+        entries = self._sample_entries(opponents, t_env, active)
+        batch = []
+        for entry, opponent in zip(entries, opponents):
+            if entry is not _SOURCE and opponent not in self._available_opponents:
+                opponent = self.rng.choice(self._available_opponents)
+            batch.append(entry.to_scenario_spec(self.rng, entry.opponent_spec or opponent, **self._fighter_counts))
+        self._recent_sampled.extend(batch)
+        return batch
+
+    def record_episode(self, spec: ScenarioSpec | dict, info: dict, *, ep_len: int = 0,
+                       mean_engage_distance: float = 0.0, card_context: dict | None = None) -> None:
+        if self.mode == "off":
+            return
+        spec = coerce_scenario_spec(spec)
+        context = card_context or {}
+        opponent = context.get("opponent_spec") or spec.opponent_spec
+        self._opponent_slot(opponent)
+        key = (spec.scenario_id, opponent)
+        entry = self.plr_pool.get(spec.scenario_id) or self.llm_frontier.get(spec.scenario_id)
+        features = entry.arena_params() if entry else {
+            name: getattr(spec, name) if name != "random_pos_prob" else float(spec.random_pos)
+            for name in _BOUND_KEYS
+        }
+        if spec.scenario_id == "udr":
+            # UDR has no persistent entries. Retain recent physical settings under its shared ID.
+            key = (("udr", *features.values()), opponent)
+            if key not in self._windows:
+                udr_keys = [item for item in self._windows if isinstance(item[0], tuple)]
+                if len(udr_keys) >= max(1, self.config.max_pool_size):
+                    del self._windows[udr_keys[0]]
+        if key not in self._windows:
+            self._windows[key] = _EpisodeWindow(features, deque(maxlen=max(1, self.config.window_episodes)))
+        won = bool(info.get("battle_won"))
+        draw = bool(info.get("battle_draw"))
+        self._windows[key].outcomes.append({
+            "win_rate": float(won),
+            "draw_rate": float(draw),
+            "mean_ep_len": float(ep_len),
+            "isolated_loss_rate": float(not won and not draw and info.get("isolated_deaths", 0) > 0),
+            "mean_first_kill_step": float(info.get("first_kill_step", context.get("first_kill_step", ep_len))),
+            "mean_ally_l_left_frac": float(info.get("ally_l_missiles_left_frac", context.get("ally_l_missiles_left_frac", 0.0))),
+            "mean_ally_s_left_frac": float(info.get("ally_s_missiles_left_frac", context.get("ally_s_missiles_left_frac", 0.0))),
+            "mean_engage_distance": float(mean_engage_distance),
+        })
+
+    def _add_entries(self, pool, entries):
+        pool.update((entry.entry_id, entry) for entry in entries)
+        limit = max(0, self.config.max_pool_size)
+        while len(self.plr_pool) + len(self.llm_frontier) > limit:
+            pools = (self.plr_pool, self.llm_frontier)
+            # Preserve both sampling branches when there is room for at least one entry in each.
+            candidates = [(branch, entry) for branch in pools if len(branch) > 1 or limit < 2
+                          for entry in branch.values()]
+            branch, evicted = min(candidates, key=lambda pair: (
+                {"too_hard": 0, "mastered": 1, "active": 2}[pair[1].status],
+                pair[1].created_t_env,
+            ))
+            del branch[evicted.entry_id]
+            self._windows = {key: window for key, window in self._windows.items() if key[0] != evicted.entry_id}
+
+    def _audit(self, t_env):
+        cfg = self.config
+        reverts = []
+        for pool in (self.plr_pool, self.llm_frontier):
+            for entry in list(pool.values()):
+                windows = [(opponent, window) for opponent, window in self._entry_windows(entry)
+                           if len(window.outcomes) >= cfg.min_eval_episodes]
+                if not windows:
+                    continue
+                win_rate = mean(window.win_rate for _, window in windows)
+                params = entry.arena_params()
+                if win_rate >= cfg.frontier_advance_winrate and win_rate >= cfg.too_hard_winrate:
+                    for name, value in params.items():
+                        self.frontier_lo[name] = min(self.frontier_lo[name], value)
+                        self.frontier_hi[name] = max(self.frontier_hi[name], value)
+                if entry.status == "too_hard":
+                    continue
+                if win_rate < cfg.too_hard_winrate:
+                    pool[entry.entry_id] = replace(entry, status="too_hard")
+                    self.reverts_count += 1
+                    halfstep, _ = _project(CurriculumEntry(
+                        f"revert_{next(self._entry_serial)}",
+                        **{name: (getattr(_SOURCE, name) + value) / 2 for name, value in params.items()},
+                        opponent_spec=entry.opponent_spec, source="revert_halfstep", created_t_env=t_env,
+                        rationale="Reduced the arena shift after a below-ZPD win rate.",
+                    ), self._bounds)
+                    reverts.append(halfstep)
+                    self.reverts_history.append({
+                        "t_env": t_env,
+                        "cause": "below_zpd",
+                        "win_rate": round(win_rate, 4),
+                        "failure_diagnostics": [
+                            {"opponent_slot": self._opponent_slot(opponent), **window.summary()}
+                            for opponent, window in windows
+                        ],
+                        "reverted_scenario_features": halfstep.arena_params(),
+                    })
+                else:
+                    status = "mastered" if win_rate > cfg.mastered_winrate else "active"
+                    pool[entry.entry_id] = replace(entry, status=status)
+        self._add_entries(self.plr_pool, reverts)
+        return reverts
+
+    def _prompts(self, styles, proposal_limit):
+        def opponent_fields(opponent):
+            style = styles.get(opponent, "unknown")
+            return {"opponent_slot": self._opponent_slot(opponent),
+                    "inferred_style": style if isinstance(style, str) and style in STYLE_CATALOG else "unknown"}
+
+        system_prompt = (
+            "Design a training curriculum for a multi-agent arena from anonymized performance windows. "
+            "Use the inferred styles and observed outcomes to identify weaknesses and propose settings "
+            "near the current learning frontier. arena_width and arena_height correspond to size_x and size_y. "
+            "long_range_quota corresponds to ally_l_missile and enemy_l_missile. "
+            "short_range_quota corresponds to ally_s_missile and enemy_s_missile. "
+            'Return only a JSON object with a string "diagnosis" and a list "proposals". '
+            f"Give 1 to {proposal_limit} proposal objects with numeric setting keys from allowed_intervals "
+            "and an optional opponent_slot and rationale. Omitted settings use source defaults."
+        )
+        intervals = self._bounds if self.mode == "llm_raw" else self._trust_limits()
+        user_prompt = json.dumps({
+            "opponents": [opponent_fields(opponent) for opponent in self._available_opponents],
+            "windows": [
+                {**opponent_fields(opponent), **window.summary()}
+                for (_, opponent), window in self._windows.items()
+            ],
+            "previous_reverts": self.reverts_history[-max(1, self.config.max_pool_size):],
+            "allowed_intervals": intervals,
+        }, sort_keys=True, allow_nan=False)
+        return system_prompt, user_prompt
+
+    def _parse_proposals(self, payload, t_env, proposal_limit):
+        if not isinstance(payload, dict) or not isinstance(payload.get("diagnosis"), str):
+            raise CardLLMError("Curriculum response requires a diagnosis string")
+        proposals = payload.get("proposals")
+        if not isinstance(proposals, list):
+            raise CardLLMError("Curriculum response requires a proposals list")
+        entries, clips = [], {}
+        limits = self._bounds if self.mode == "llm_raw" else self._trust_limits()
+        for proposal in proposals[:proposal_limit]:
+            if not isinstance(proposal, dict):
+                continue
+            slot = proposal.get("opponent_slot")
+            opponent = self._anon_to_opp.get(slot, "") if isinstance(slot, str) else ""
+            if opponent not in self._available_opponents:
+                opponent = ""
+            values = {name: proposal[name] for name in _BOUND_KEYS if name in proposal}
+            if any(type(value) not in (int, float) or (isinstance(value, float) and not math.isfinite(value))
+                   for value in values.values()):
+                continue
+            if not values and not opponent:
+                continue
+            rationale = proposal.get("rationale", "")
+            entry = CurriculumEntry(f"llm_{next(self._entry_serial)}", **values,
+                                    opponent_spec=opponent, source="llm", created_t_env=t_env,
+                                    rationale=rationale if isinstance(rationale, str) else "")
+            entry, clipped = _project(entry, limits)
+            validate_physical(entry.to_scenario_spec(self.rng, opponent, **self._fighter_counts))
+            entries.append(entry)
+            clips[entry.entry_id] = clipped
+        if not entries:
+            raise CardLLMError("Curriculum response contained no valid proposals")
+        return entries, clips
+
+    def _append_jsonl(self, name, record):
+        if self.output_dir:
+            self.output_dir.mkdir(parents=True, exist_ok=True)
+            with (self.output_dir / name).open("a", encoding="utf-8") as handle:
+                handle.write(json.dumps(record, ensure_ascii=False, sort_keys=True) + "\n")
+
+    def _llm_proposals(self, t_env, styles):
+        self.llm_calls += 1
+        self._call_serial += 1
+        call_id = f"call_{self._call_serial:04d}"
+        proposal_limit = max(1, min(3, self.config.proposals_per_update))
+        system_prompt = user_prompt = response = error = ""
+        usage = {}
+        payload = None
+        started = time.perf_counter()
+        try:
+            system_prompt, user_prompt = self._prompts(styles, proposal_limit)
+            if self.llm_client is None:
+                self.llm_client = self._build_llm_client()
+            result = self.llm_client.complete_json(system_prompt, user_prompt)
+            content = result if isinstance(result, str) else result.content
+            if not isinstance(content, str):
+                response = repr(content)
+                raise CardLLMError("Curriculum response content must be text")
+            response = content
+            usage = getattr(result, "token_usage", {}) or {}
+            payload = extract_json_payload(response)
+            entries, clips = self._parse_proposals(payload, t_env, proposal_limit)
+        except Exception as exc:
+            error = f"{type(exc).__name__}: {exc}"
+            self.llm_fallbacks += 1
+            entries, clips = self._random_proposals(t_env, self.config.proposals_per_update), {}
+        call = {
+            "call_id": call_id, "t_env": t_env, "status": "error" if error else "ok",
+            "error": error, "latency_seconds": time.perf_counter() - started,
+            "token_usage": usage, "fallback_used": bool(error),
+        }
+        if self.output_dir and self.config.record_calls:
+            path = self.output_dir / "curriculum_llm_calls" / call_id
+            path.mkdir(parents=True, exist_ok=False)
+            (path / "prompt.txt").write_text(f"{system_prompt}\n\n{user_prompt}\n", encoding="utf-8")
+            (path / "response.txt").write_text(response, encoding="utf-8")
+            if error:
+                (path / "error.txt").write_text(error + "\n", encoding="utf-8")
+            else:
+                (path / "parsed.json").write_text(json.dumps(payload, indent=2) + "\n", encoding="utf-8")
+            self._append_jsonl("curriculum_llm_calls.jsonl", call)
+        return entries, clips, call
+
+    def maybe_update(self, t_env: int, *, opponent_styles: dict[str, str] | None = None,
+                     test_source_winrate: float | None = None) -> dict | None:
+        if not self.is_active(t_env, test_source_winrate=test_source_winrate):
+            return None
+        if self._last_update_t_env >= 0 and t_env - self._last_update_t_env < self.config.update_interval_steps:
+            return None
+        self._last_update_t_env = t_env
+        previous_revert_count = self.reverts_count
+        reverts, proposals, clips = [], [], {}
+        call = None
+        if self.mode in ("plr_only", "llm_acg"):
+            reverts = self._audit(t_env)
+        if self.mode == "plr_only":
+            proposals = self._random_proposals(t_env, self.config.proposals_per_update)
+            self._add_entries(self.plr_pool, proposals)
+        elif self.mode in _LLM_MODES:
+            proposals, clips, call = self._llm_proposals(t_env, opponent_styles or {})
+            if self.mode == "llm_raw":
+                self._windows = {key: window for key, window in self._windows.items()
+                                 if key[0] not in self.llm_frontier}
+                self.llm_frontier.clear()
+                self._add_entries(self.llm_frontier, proposals)
+            elif call["fallback_used"]:
+                self._add_entries(self.plr_pool, proposals)
+            else:
+                prev = list(self.llm_frontier.values())
+                self.llm_frontier.clear()
+                if prev:
+                    self._add_entries(self.plr_pool, prev)
+                self._add_entries(self.llm_frontier, proposals)
+                if not self.plr_pool:
+                    self._add_entries(self.plr_pool, self._random_proposals(t_env, self.config.proposals_per_update))
+        summary = {
+            "t_env": t_env, "mode": self.mode, "anchor_winrate": self.anchor_winrate(),
+            "test_source_winrate": test_source_winrate,
+            "frontier_lo": dict(self.frontier_lo), "frontier_hi": dict(self.frontier_hi),
+            "proposals": [entry.to_dict() for entry in proposals], "clipped_dims": clips,
+            "reverts": [entry.to_dict() for entry in reverts],
+            "revert_diagnostics": self.reverts_history[previous_revert_count:],
+            "pool_size": len(self.plr_pool) + len(self.llm_frontier),
+            "fallback_used": bool(call and call["fallback_used"]), "error": call["error"] if call else "",
+            "call_id": call["call_id"] if call else None,
+        }
+        self._append_jsonl("curriculum_history.jsonl", summary)
+        return summary
+
+    def get_telemetry(self, t_env: int) -> dict[str, float]:
+        recent = self._recent_sampled or [ScenarioSpec("source")]
+        return {
+            "curr/active": float(self.is_active(t_env, test_source_winrate=self._test_source_winrate)),
+            "curr/pool_size": float(len(self.plr_pool) + len(self.llm_frontier)),
+            "curr/anchor_wr": float(self.anchor_winrate()),
+            "curr/mean_size_x": float(mean(spec.size_x for spec in recent)),
+            "curr/mean_size_y": float(mean(spec.size_y for spec in recent)),
+            "curr/random_pos_rate": float(mean(int(spec.random_pos) for spec in recent)),
+            "curr/reverts": float(self.reverts_count),
+            "curr/llm_calls": float(self.llm_calls),
+            "curr/llm_fallbacks": float(self.llm_fallbacks),
+        }

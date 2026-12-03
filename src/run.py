@@ -13,6 +13,7 @@ from types import SimpleNamespace as SN
 import torch as th
 
 from envs.maca_opponent_pool import OpponentPool
+from llm_marl.curriculum_designer import CurriculumConfig, CurriculumDesigner
 from llm_marl.runtime import build_card_runtime
 from llm_marl.shaping_weights import ShapingWeightManager
 from controllers import REGISTRY as mac_REGISTRY
@@ -202,6 +203,32 @@ def run_sequential(args, logger):
                 test_opponent_spec=pool_cfg.get("test_opponent_spec", "rule:attack"),
                 test_opponent_specs=test_specs,
             )
+
+        curriculum_designer = None
+        curr_cfg = getattr(args, "curriculum", {}) or {}
+        card_llm_cfg = (getattr(args, "card", {}) or {}).get("llm") or {}
+        curriculum_config = CurriculumConfig.from_dict(
+            curr_cfg,
+            fallback_llm_env_file=card_llm_cfg.get("env_file", ""),
+            fallback_llm_model=card_llm_cfg.get("model", ""),
+        )
+        if curriculum_config.enabled and curriculum_config.mode != "off":
+            if not hasattr(runner, "set_curriculum_designer"):
+                raise ValueError("Curriculum training requires ParallelRunner")
+            output_dir = getattr(card_runtime, "output_dir", None) or os.path.join(
+                args.local_results_path, "card", args.unique_token,
+            )
+            curriculum_designer = CurriculumDesigner(
+                curriculum_config,
+                output_dir=output_dir,
+                seed=args.seed,
+                n_side1_fighters=env_info["n_agents"],
+                n_side2_fighters=env_info.get("n_enemies", env_info["n_agents"]),
+                default_opponents=opponent_pool.rules if opponent_pool is not None else None,
+                # MaCA's native radar and jamming lookups use indices 0 through 2.
+                max_band=2,
+            )
+            runner.set_curriculum_designer(curriculum_designer)
 
         # Default/Base scheme
         scheme = {
@@ -469,6 +496,24 @@ def run_sequential(args, logger):
                         best_test_wr, best_test_ret = result
                         logger.console_logger.info("Saved best validation model to %s", best_path)
 
+            log_due = runner.t_env - last_log_T >= args.log_interval
+            if curriculum_designer is not None:
+                test_summary = getattr(runner, "last_test_summary", None) or {}
+                opponent_styles = None
+                if card_runtime is not None:
+                    opponent_styles = {
+                        spec: card_runtime.current_opponent_style(spec)
+                        for spec in curriculum_designer.known_opponents()
+                    }
+                update = curriculum_designer.maybe_update(
+                    runner.t_env,
+                    opponent_styles=opponent_styles,
+                    test_source_winrate=test_summary.get("battle_won_mean"),
+                )
+                if update is not None or log_due:
+                    for key, value in curriculum_designer.get_telemetry(runner.t_env).items():
+                        logger.log_stat(key, value, runner.t_env)
+
             if args.save_model and not save_model_final_only and (
                 runner.t_env - model_save_time >= args.save_model_interval
                 or model_save_time == 0
@@ -478,7 +523,7 @@ def run_sequential(args, logger):
 
             episode += args.batch_size_run
 
-            if (runner.t_env - last_log_T) >= args.log_interval:
+            if log_due:
                 logger.log_stat("episode", episode, runner.t_env)
                 logger.print_recent_stats()
                 last_log_T = runner.t_env

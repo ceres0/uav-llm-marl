@@ -1042,6 +1042,12 @@ class CardRuntime:
             return [0.0] * int(vector_dim or 8)
         return list(profile.behavior_vector)
 
+    def current_opponent_style(self, opponent_spec=None) -> str:
+        profile = self._opponent_profile_for(opponent_spec)
+        if profile is None or not getattr(profile, "opponent_style", None):
+            return "unknown"
+        return str(profile.opponent_style)
+
     def current_opponent_aux_labels(self, opponent_spec=None):
         profile = self._opponent_profile_for(opponent_spec)
         if profile is None:

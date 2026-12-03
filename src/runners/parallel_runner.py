@@ -21,6 +21,9 @@ class ParallelRunner(_TestOpponentEvaluation):
         self.card_contexts = {}
         self.set_opponent_pool(None)
         self._active_opponent_specs = {}
+        self.curriculum_designer = None
+        self._active_scenario_specs = {}
+        self._curriculum_ever_used = False
         self.batch_size = self.args.batch_size_run
         self.env_start_delay = getattr(self.args, "parallel_env_start_delay", 0.0)
         if (
@@ -58,6 +61,10 @@ class ParallelRunner(_TestOpponentEvaluation):
             or (card_cfg.get("opponent") or {}).get("enabled", False)
         )
         pbrs_active = bool(pbrs_cfg.get("enabled", False))
+        curr_cfg = getattr(self.args, "curriculum", {}) or {}
+        curriculum_active = bool(curr_cfg.get("enabled", False)) and (
+            str(curr_cfg.get("mode", "off") or "off").strip().lower() != "off"
+        )
 
         env_fn = env_REGISTRY[self.args.env]
         env_args = [self.args.env_args.copy() for _ in range(self.batch_size)]
@@ -80,6 +87,7 @@ class ParallelRunner(_TestOpponentEvaluation):
                     card_active,
                     pbrs_active,
                 ),
+                kwargs={"curriculum_active": curriculum_active},
             )
             for idx, (env_arg, worker_conn) in enumerate(
                 zip(env_args, self.worker_conns)
@@ -122,6 +130,9 @@ class ParallelRunner(_TestOpponentEvaluation):
 
     def set_card_runtime(self, card_runtime):
         self.card_runtime = card_runtime
+
+    def set_curriculum_designer(self, designer):
+        self.curriculum_designer = designer
 
     def set_pbrs_weight_provider(self, provider):
         self.pbrs_weight_provider = provider
@@ -202,15 +213,38 @@ class ParallelRunner(_TestOpponentEvaluation):
     def reset(self, test_mode=False):
         self.batch = self.new_batch()
 
+        designer = getattr(self, "curriculum_designer", None)
+        force_source = test_mode and (
+            designer is not None or getattr(self, "_curriculum_ever_used", False)
+        )
         specs = [None] * self.batch_size
+        self._active_scenario_specs = {}
         if test_mode and self._use_test_opponents:
             specs = self._next_test_specs(self.batch_size)
+        elif force_source:
+            env_args = getattr(self.args, "env_args", None)
+            if env_args is not None:
+                source_rule = env_args.get("opponent_policy") or "attack"
+                source_opponent = env_args.get("opponent_spec") or f"rule:{source_rule}"
+                specs = [source_opponent] * self.batch_size
+        elif not test_mode and designer is not None:
+            self._curriculum_ever_used = True
+            scenarios = designer.sample_batch(self.batch_size, self.t_env, opponent_pool=self.opponent_pool)
+            self._active_scenario_specs = dict(enumerate(scenarios))
+            specs = [scenario.opponent_spec for scenario in scenarios]
         elif not test_mode and self.opponent_pool is not None:
             specs = self.opponent_pool.sample_batch(self.batch_size)
         self._active_opponent_specs = dict(enumerate(specs))
         reset_options = [
             {"opponent_spec": spec} if spec is not None else None for spec in specs
         ]
+        if force_source:
+            reset_options = [{**(opts or {}), "scenario_spec": "source"} for opts in reset_options]
+        elif self._active_scenario_specs:
+            for idx, scenario in self._active_scenario_specs.items():
+                reset_options[idx]["scenario_spec"] = (
+                    "source" if scenario.scenario_id == "source" else scenario.to_dict()
+                )
 
         for parent_conn, opts in zip(self.parent_conns, reset_options):
             parent_conn.send(("reset", opts))
@@ -258,6 +292,8 @@ class ParallelRunner(_TestOpponentEvaluation):
 
     def run(self, test_mode=False):
         self.reset(test_mode=test_mode)
+        designer = None if test_mode else getattr(self, "curriculum_designer", None)
+        engage_distances = [0.0] * self.batch_size if designer is not None else None
 
         if self.args.common_reward:
             episode_returns = [0 for _ in range(self.batch_size)]
@@ -352,10 +388,20 @@ class ParallelRunner(_TestOpponentEvaluation):
                     episode_lengths[idx] += 1
                     if not test_mode:
                         self.env_steps_this_run += 1
+                    if designer is not None:
+                        engage_distances[idx] += (data.get("card_context") or {}).get("engage_distance", 0.0)
 
                     env_terminated = False
                     if data["terminated"]:
                         final_env_infos.append(data["info"])
+                        if designer is not None:
+                            designer.record_episode(
+                                self._active_scenario_specs[idx],
+                                data["info"],
+                                ep_len=episode_lengths[idx],
+                                mean_engage_distance=engage_distances[idx] / episode_lengths[idx],
+                                card_context=data.get("card_context"),
+                            )
                         if test_mode:
                             self._record_test_opponent(
                                 self._active_opponent_specs.get(idx),
@@ -577,6 +623,7 @@ def env_worker(
     reset_retry_delay=5.0,
     card_active=False,
     pbrs_active=False,
+    curriculum_active=False,
 ):
     env = env_fn.x()
     first_reset = True
@@ -620,7 +667,7 @@ def env_worker(
                     "terminated": terminated,
                     "info": env_info,
                 }
-                if card_active:
+                if card_active or curriculum_active:
                     payload["card_context"] = env.get_card_context()
                 if pbrs_active:
                     payload["phi"] = env.get_potential()
@@ -652,8 +699,9 @@ def env_worker(
                     "avail_actions": env.get_avail_actions(),
                     "obs": env.get_obs(),
                 }
-                if card_active:
+                if card_active or curriculum_active:
                     payload["card_context"] = env.get_card_context()
+                if card_active:
                     payload["card_env_descriptor"] = env.get_card_env_descriptor()
                 if pbrs_active:
                     payload["phi"] = env.get_potential()

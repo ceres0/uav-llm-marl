@@ -1,5 +1,6 @@
 import math
 import os
+import random
 import sys
 import numpy as np
 
@@ -7,6 +8,7 @@ from .maca_codec import SideCodec
 from .maca_policy_opponent import PolicyOpponent, parse_opponent_spec
 from .maca_potential import compute_maca_potential, default_formation_distance
 from .maca_rule_opponents import create_rule_opponent
+from .maca_scenario import coerce_scenario_spec, default_scenario_cache_dir, materialize_map_file
 from .multiagentenv import MultiAgentEnv
 
 
@@ -103,6 +105,8 @@ class MaCAWrapper(MultiAgentEnv):
         potential_d_form=None,
         potential_sigma_f=40.0,
         potential_awacs_safe_dist=400.0,
+        *,
+        scenario_cache_dir=None,
         **kwargs,
     ):
         self.maca_root = _find_maca_root(maca_path)
@@ -121,6 +125,7 @@ class MaCAWrapper(MultiAgentEnv):
 
         self._maca_config = maca_config
         self._position_calc = position_calc
+        self._MaCAEnvironmentCls = MaCAEnvironment
         self._RuleOpponentCls = RuleOpponent
         self._RuleObsConstructCls = RuleObsConstruct
 
@@ -139,6 +144,10 @@ class MaCAWrapper(MultiAgentEnv):
 
         self.map_name = map_name
         self._seed = int(seed) if seed is not None else 0
+        self._scenario_rng = random.Random(self._seed)
+        self.scenario_cache_dir = (
+            default_scenario_cache_dir() if scenario_cache_dir is None else scenario_cache_dir
+        )
         self.random_pos = bool(random_pos)
         self.render_flag = bool(render)
         self.n_move_dirs = int(n_move_dirs)
@@ -204,17 +213,76 @@ class MaCAWrapper(MultiAgentEnv):
         else:
             self.episode_limit = int(time_limit)
 
-        self._env = MaCAEnvironment(
-            self.map_path,
+        self._env = self._create_arena(self.map_path, self.random_pos, self._seed)
+
+        self.l_missile_range = float(self._maca_config.get_l_missile_dis())
+        self.s_missile_range = float(self._maca_config.get_s_missile_dis())
+        self.max_l_missile = float(max(1, self._maca_config.get_l_missile_num()))
+        self.max_s_missile = float(max(1, self._maca_config.get_s_missile_num()))
+        self.max_missiles_total = self.max_l_missile + self.max_s_missile
+        self._refresh_arena()
+
+        # Side 2 opponent controller (rule or neural policy)
+        self.opponent_epsilon = float(opponent_epsilon or 0.0)
+        self.opponent_mid_switch_step = int(opponent_mid_switch_step or 0)
+        self.opponent_mid_switch_spec = str(opponent_mid_switch_spec or "").strip()
+        self._mid_switched = False
+        self._policy_cache = {}
+        self._rule_cache = {}
+        self._opponent_kind = "rule"
+        self._opponent_agent = None
+        self._policy_opponent = None
+        self.opponent_policy = str(opponent_policy or "attack")
+        initial_spec = (
+            str(opponent_spec).strip()
+            if opponent_spec not in (None, "")
+            else f"rule:{self.opponent_policy}"
+        )
+        self._base_opponent_spec = initial_spec
+        self.opponent_spec = initial_spec
+        self.set_opponent(initial_spec)
+
+        self._step_cnt = 0
+        self._side1_raw = None
+        self._side2_raw = None
+        self._obs = None
+        self._last_opp_targets = []
+        self._last_opp_fire_targets = []
+        self._last_opp_inflight_targets = []
+        self._last_step_ally_deaths = 0
+        self._last_step_enemy_kills = 0
+        self._last_step_isolated_deaths = 0
+        self._ep_isolated_deaths = 0
+
+        # Cumulative battle statistics
+        self.battles_won = 0
+        self.battles_game = 0
+        self.battles_draw = 0
+        self.timeouts = 0
+
+        self.scenario_id = "source"
+        self._scenario_descriptor_enabled = scenario_cache_dir is not None
+        self._active_map_key = (self.map_path, self.random_pos)
+        self._source_scenario = (
+            self.map_path, self.random_pos,
+            self.opponent_mid_switch_step, self.opponent_mid_switch_spec,
+        )
+        self._reset_episode_diagnostics()
+        self._refresh_raw_obs()
+
+    def _create_arena(self, map_path, random_pos, seed):
+        return self._MaCAEnvironmentCls(
+            map_path,
             "raw",
             "raw",
             max_step=self.episode_limit,
             render=self.render_flag,
-            random_pos=self.random_pos,
+            random_pos=random_pos,
             log=False,
-            random_seed=self._seed,
+            random_seed=seed,
         )
 
+    def _refresh_arena(self):
         self.size_x, self.size_y = self._env.get_map_size()
         self.max_dist = math.hypot(self.size_x, self.size_y)
         (
@@ -233,12 +301,6 @@ class MaCAWrapper(MultiAgentEnv):
         self.n_agents = self.n_ally_detectors + self.n_ally_fighters
         self.n_enemies = self.n_enemy_detectors + self.n_enemy_fighters
         self.n_actions = 1 + self.n_move_dirs + 2 * self.n_enemies
-
-        self.l_missile_range = float(self._maca_config.get_l_missile_dis())
-        self.s_missile_range = float(self._maca_config.get_s_missile_dis())
-        self.max_l_missile = float(max(1, self._maca_config.get_l_missile_num()))
-        self.max_s_missile = float(max(1, self._maca_config.get_s_missile_num()))
-        self.max_missiles_total = self.max_l_missile + self.max_s_missile
 
         # M0 symmetric codecs for Side 1 (Red, canonical) and Side 2 (Blue, mirrored)
         self.side1_codec = SideCodec(
@@ -276,28 +338,9 @@ class MaCAWrapper(MultiAgentEnv):
             position_calc=self._position_calc,
         )
 
-        # Side 2 opponent controller (rule or neural policy)
-        self.opponent_epsilon = float(opponent_epsilon or 0.0)
-        self.opponent_mid_switch_step = int(opponent_mid_switch_step or 0)
-        self.opponent_mid_switch_spec = str(opponent_mid_switch_spec or "").strip()
-        self._mid_switched = False
-        self._policy_cache = {}
-        self._rule_cache = {}
         self._opponent_obs_builder = self._RuleObsConstructCls(
             self.size_x, self.size_y, self.n_enemy_detectors, self.n_enemy_fighters
         )
-        self._opponent_kind = "rule"
-        self._opponent_agent = None
-        self._policy_opponent = None
-        self.opponent_policy = str(opponent_policy or "attack")
-        initial_spec = (
-            str(opponent_spec).strip()
-            if opponent_spec not in (None, "")
-            else f"rule:{self.opponent_policy}"
-        )
-        self._base_opponent_spec = initial_spec
-        self.opponent_spec = initial_spec
-        self.set_opponent(initial_spec)
 
         # Isolated death threshold (outside X-band mutual support / 1.5 * d_form)
         d_form_eff = (
@@ -306,26 +349,6 @@ class MaCAWrapper(MultiAgentEnv):
             else default_formation_distance(self.size_y, self.n_ally_fighters)
         )
         self._isolated_death_dist = max(180.0, 1.5 * d_form_eff)
-
-        self._step_cnt = 0
-        self._side1_raw = None
-        self._side2_raw = None
-        self._obs = None
-        self._last_opp_targets = []
-        self._last_opp_fire_targets = []
-        self._last_opp_inflight_targets = []
-        self._last_step_ally_deaths = 0
-        self._last_step_enemy_kills = 0
-        self._last_step_isolated_deaths = 0
-        self._ep_isolated_deaths = 0
-
-        # Cumulative battle statistics
-        self.battles_won = 0
-        self.battles_game = 0
-        self.battles_draw = 0
-        self.timeouts = 0
-
-        self._refresh_raw_obs()
 
     def set_opponent(self, spec):
         """
@@ -338,7 +361,8 @@ class MaCAWrapper(MultiAgentEnv):
             rule_name = parsed["rule_set"]
             self._opponent_kind = "rule"
             self.opponent_policy = rule_name
-            if rule_name not in self._rule_cache:
+            cache_key = (rule_name, int(self.size_x), int(self.size_y))
+            if cache_key not in self._rule_cache:
                 agent = create_rule_opponent(
                     self._RuleOpponentCls, rule_set=rule_name, seed=self._seed + 10007
                 )
@@ -349,8 +373,8 @@ class MaCAWrapper(MultiAgentEnv):
                     self.n_enemy_fighters,
                     enemy_total_num=self.n_agents,
                 )
-                self._rule_cache[rule_name] = agent
-            self._opponent_agent = self._rule_cache[rule_name]
+                self._rule_cache[cache_key] = agent
+            self._opponent_agent = self._rule_cache[cache_key]
             self._policy_opponent = None
         else:
             self._opponent_kind = "policy"
@@ -584,6 +608,8 @@ class MaCAWrapper(MultiAgentEnv):
             for j in range(self.n_enemies)
             if prev_e_alive[j] and not curr_e_alive[j]
         ]
+        if newly_dead_enemies and self._first_kill_step == -1:
+            self._first_kill_step = self._step_cnt
         isolated_deaths = 0
         for idx in newly_dead_allies:
             x, y = prev_a_pos[idx]
@@ -660,6 +686,7 @@ class MaCAWrapper(MultiAgentEnv):
             info["dead_allies"] = int(self.n_agents - ally_alive)
             info["dead_enemies"] = int(self.n_enemies - enemy_alive)
             info["isolated_deaths"] = int(self._ep_isolated_deaths)
+            info.update(self._episode_diagnostics(terminated=True))
 
             if o_game_rew > e_game_rew:
                 self.battles_won += 1
@@ -689,16 +716,96 @@ class MaCAWrapper(MultiAgentEnv):
 
         return self._obs, reward_out, terminated, truncated, info
 
+    def _apply_scenario(self, scenario, seed):
+        opponent_spec = None
+        if isinstance(scenario, str) and scenario == "source":
+            map_path, random_pos, switch_step, switch_spec = self._source_scenario
+            scenario_id = "source"
+        else:
+            spec = coerce_scenario_spec(scenario)
+            if (spec.n_side1_fighters, spec.n_side2_fighters) != (self.n_agents, self.n_enemies):
+                raise ValueError(
+                    "Scenario fighter counts must match the wrapper team sizes "
+                    f"({self.n_agents}, {self.n_enemies})"
+                )
+            map_path = materialize_map_file(spec, self.scenario_cache_dir)
+            random_pos = bool(spec.random_pos)
+            scenario_id = spec.scenario_id
+            opponent_spec = spec.opponent_spec
+            switch_step, switch_spec = spec.opponent_mid_switch_step, spec.opponent_mid_switch_spec
+
+        current_path, current_random_pos = self._active_map_key
+        map_changed = map_path != current_path
+        if map_changed:
+            arena_seed = int(seed) if seed is not None else self._scenario_rng.getrandbits(32)
+            arena = self._create_arena(map_path, random_pos, arena_seed)
+            ally_det, ally_fgt, enemy_det, enemy_fgt = arena.get_unit_num()
+            if (ally_det + ally_fgt, enemy_det + enemy_fgt) != (self.n_agents, self.n_enemies):
+                arena.close()
+                raise ValueError("Changing the arena cannot change the wrapper team sizes")
+            if (enemy_det, enemy_fgt) != (self.n_enemy_detectors, self.n_enemy_fighters):
+                self._rule_cache.clear()
+            self._env.close()
+            self._env = arena
+            self._refresh_arena()
+        elif random_pos != current_random_pos:
+            self._env.env.random_pos = random_pos
+
+        self.map_path, self.random_pos = map_path, random_pos
+        self._active_map_key = (map_path, random_pos)
+        self.scenario_id = scenario_id
+        self._scenario_descriptor_enabled = True
+        self.opponent_mid_switch_step = switch_step
+        self.opponent_mid_switch_spec = switch_spec
+        return map_changed, opponent_spec
+
+    def _reset_episode_diagnostics(self):
+        self._first_kill_step = -1
+        defaults = (
+            ("l_missile_num", self._maca_config.get_l_missile_num()),
+            ("s_missile_num", self._maca_config.get_s_missile_num()),
+        )
+        self._initial_missile_totals = tuple(
+            tuple(sum(unit.get(key, default) for unit in fighters) for key, default in defaults)
+            for fighters in (self.ally_fgt_props, self.enemy_fgt_props)
+        )
+
+    def _episode_diagnostics(self, terminated=False):
+        fighters = self._side1_raw["fighter_obs_list"]
+        l_total, s_total = self._initial_missile_totals[0]
+        first_kill_step = self._first_kill_step
+        if first_kill_step == -1 and terminated:
+            first_kill_step = self.episode_limit
+        return {
+            "ally_l_missiles_left_frac": (
+                sum(unit["l_missile_left"] for unit in fighters) / l_total if l_total else 0.0
+            ),
+            "ally_s_missiles_left_frac": (
+                sum(unit["s_missile_left"] for unit in fighters) / s_total if s_total else 0.0
+            ),
+            "first_kill_step": first_kill_step,
+        }
+
     def reset(self, seed=None, options=None):
+        options = options if isinstance(options, dict) else {}
+        scenario = options.get("scenario_spec")
+        map_changed, scenario_opponent = False, None
+        if scenario is not None:
+            map_changed, scenario_opponent = self._apply_scenario(scenario, seed)
+        opponent_override = options.get("opponent_spec")
+
+        # Newly created opponent controllers use the current reset seed.
+        if seed is not None:
+            self._seed = int(seed)
+        if opponent_override or scenario_opponent is not None:
+            self._base_opponent_spec = str(opponent_override) if opponent_override else scenario_opponent
+            self.set_opponent(self._base_opponent_spec)
+        elif map_changed or self.opponent_spec != self._base_opponent_spec:
+            self.set_opponent(self._base_opponent_spec)
         if seed is not None:
             self.seed(seed)
-        self._mid_switched = False
-        if isinstance(options, dict) and options.get("opponent_spec"):
-            self._base_opponent_spec = str(options["opponent_spec"])
-            self.set_opponent(self._base_opponent_spec)
-        elif self.opponent_spec != self._base_opponent_spec:
-            self.set_opponent(self._base_opponent_spec)
 
+        self._mid_switched = False
         self._step_cnt = 0
         self._last_opp_targets = []
         self._last_opp_fire_targets = []
@@ -707,6 +814,7 @@ class MaCAWrapper(MultiAgentEnv):
         self._last_step_enemy_kills = 0
         self._last_step_isolated_deaths = 0
         self._ep_isolated_deaths = 0
+        self._reset_episode_diagnostics()
         self._env.reset()
         if self._opponent_agent is not None:
             self._opponent_agent.reset()
@@ -821,10 +929,12 @@ class MaCAWrapper(MultiAgentEnv):
             "enemy_kills_step": int(self._last_step_enemy_kills),
             "isolated_deaths_step": int(self._last_step_isolated_deaths),
             "opponent_spec": str(self.opponent_spec),
+            "scenario_id": self.scenario_id,
+            **self._episode_diagnostics(terminated=self._env.get_done()),
         }
 
     def get_card_env_descriptor(self):
-        return {
+        descriptor = {
             "env_name": "maca",
             "map_name": str(self.map_name),
             "reward_profile": str(self.reward_profile),
@@ -833,3 +943,12 @@ class MaCAWrapper(MultiAgentEnv):
             "n_enemies": int(self.n_enemies),
             "n_actions": int(self.n_actions),
         }
+        # Keep the legacy metadata schema until the scenario API is used.
+        if self._scenario_descriptor_enabled:
+            descriptor.update(
+                scenario_id=self.scenario_id,
+                size_x=int(self.size_x),
+                size_y=int(self.size_y),
+                random_pos=self.random_pos,
+            )
+        return descriptor
