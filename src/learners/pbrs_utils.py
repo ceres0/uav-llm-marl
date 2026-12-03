@@ -44,7 +44,7 @@ class LearnerPBRSHelper:
     """
     Learner-side dynamic Potential-Based Reward Shaping (M2).
 
-    Computes on-the-fly shaping bonuses using the current EMA weight vector w
+    Computes on-the-fly shaping bonuses using the episode's EMA weight vector w
     and annealing factor lambda(t_env) without storing shaped rewards in the
     replay buffer:
         r_pbrs(t) = lambda(t_env) * [gamma * (1 - term_t) * Phi_eff(t+1) - Phi_eff(t)]
@@ -64,6 +64,7 @@ class LearnerPBRSHelper:
         self.inject_weights_to_mixer = bool(
             cfg.get("inject_weights_to_mixer", True)
         )
+        self.gate_mixer_w_by_lambda = bool(cfg.get("gate_mixer_w_by_lambda", True))
         raw_mask = cfg.get("phi_mask", [1.0, 1.0, 1.0, 1.0]) or [1.0, 1.0, 1.0, 1.0]
         if len(raw_mask) != 4:
             raise ValueError(f"pbrs.phi_mask must have length 4, got {raw_mask}")
@@ -92,6 +93,30 @@ class LearnerPBRSHelper:
         )
         return w.view(1, 1, 4).expand(batch_size, seq_len, 4)
 
+    def _effective_batch_weights(self, batch, ref_tensor):
+        if "pbrs_weights" in batch.scheme:
+            weights = batch["pbrs_weights"].to(ref_tensor).unsqueeze(1)
+            valid = weights.abs().sum(dim=-1, keepdim=True) > 0
+            if not valid.all():
+                fallback = self.weights_tensor(batch.batch_size, 1, ref_tensor)
+                weights = th.where(valid, weights, fallback)
+        else:
+            weights = self.weights_tensor(batch.batch_size, 1, ref_tensor)
+
+        effective = weights * self.phi_mask.to(ref_tensor)
+        total = effective.sum(dim=-1, keepdim=True)
+        return effective / th.where(total > 1e-8, total, 1.0)
+
+    def _mixer_gate(self, lam):
+        if not self.gate_mixer_w_by_lambda:
+            return 1.0
+        return min(1.0, max(0.0, lam / self.lambda0)) if self.lambda0 > 0.0 else 0.0
+
+    def mixer_weights_tensor(self, batch, seq_len, t_env, ref_tensor):
+        effective = self._effective_batch_weights(batch, ref_tensor)
+        gate = self._mixer_gate(self.current_lambda(t_env))
+        return (effective * gate).expand(-1, seq_len, -1)
+
     def current_lambda(self, t_env):
         if not self.enabled or self.mode != "learner":
             return 0.0
@@ -112,16 +137,12 @@ class LearnerPBRSHelper:
             return None, {}
 
         lam = self.current_lambda(t_env)
-        w_list = self.current_weights_list()
         phi_all = batch["phi"]  # (B, T+1, 4)
-        phi_mask = self.phi_mask.to(device=phi_all.device, dtype=phi_all.dtype)
-        phi_masked = phi_all * phi_mask
-        phi_t = phi_masked[:, :-1]
-        w_t = th.tensor(w_list, dtype=phi_all.dtype, device=phi_all.device).view(
-            1, 1, 4
-        )
+        effective = self._effective_batch_weights(batch, phi_all)
+        mean_weights = effective.mean(dim=0).flatten().tolist()
+        phi_t = phi_all[:, :-1] * self.phi_mask.to(phi_all)
 
-        Phi_all = (phi_masked * w_t).sum(dim=-1, keepdim=True)
+        Phi_all = (phi_all * effective).sum(dim=-1, keepdim=True)
         Phi_t, Phi_next = Phi_all[:, :-1], Phi_all[:, 1:]
         Phi_t_eff, Phi_next_eff = Phi_t, Phi_next
         if self.center_phi_mode != "none":
@@ -131,12 +152,18 @@ class LearnerPBRSHelper:
         mask_sum = max(1.0, float(mask.sum().item()))
         stats = {
             "pbrs/lambda": float(lam),
-            "pbrs/w1_damage": float(w_list[0]),
-            "pbrs/w2_range": float(w_list[1]),
-            "pbrs/w3_evasion": float(w_list[2]),
-            "pbrs/w4_formation": float(w_list[3]),
+            "pbrs/mixer_gate": self._mixer_gate(lam),
+            "pbrs/w1_damage": mean_weights[0],
+            "pbrs/w2_range": mean_weights[1],
+            "pbrs/w3_evasion": mean_weights[2],
+            "pbrs/w4_formation": mean_weights[3],
             "pbrs/phi_total_mean": float((Phi_t * mask).sum().item() / mask_sum),
         }
+        if "reward" in batch.scheme:
+            env_reward = batch["reward"][:, :-1]
+            stats["pbrs/env_r_abs_mean"] = (
+                (env_reward.abs().mean(dim=-1, keepdim=True) * mask).sum().item() / mask_sum
+            )
         for k in range(4):
             stats[f"pbrs/phi{k + 1}_mean"] = float(
                 (phi_t[:, :, k : k + 1] * mask).sum().item() / mask_sum

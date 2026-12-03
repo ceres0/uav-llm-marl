@@ -1,4 +1,5 @@
 import json
+import math
 import os
 from collections import Counter
 
@@ -15,33 +16,27 @@ FEATURE_KEYS = [
 
 
 def _as_float(value, default=0.0):
-    try:
-        if value is None:
-            return default
-        return float(value)
-    except (TypeError, ValueError):
+    if value is None:
         return default
+    try:
+        value = float(value)
+    except (TypeError, ValueError, OverflowError):
+        return default
+    return value if math.isfinite(value) else default
 
 
 def _distance_proxy(context):
     for key in ("engage_distance", "enemy_distance", "mean_enemy_distance"):
         if key in context:
             return _as_float(context.get(key), None)
-    ally = _as_float(context.get("ally_health_fraction"), None)
-    enemy = _as_float(context.get("enemy_health_fraction"), None)
-    if ally is None or enemy is None:
-        return None
-    return abs(ally - enemy)
+    return None
 
 
 def _spread_proxy(context):
-    for key in ("formation_spread", "ally_spread", "mean_ally_distance"):
+    for key in ("formation_spread", "enemy_spread", "mean_enemy_pair_distance"):
         if key in context:
             return _as_float(context.get(key), None)
-    alive = _as_float(context.get("ally_alive"), None)
-    if alive is None:
-        return None
-    return 1.0 / max(1.0, alive)
+    return None
 
 
 def _target_id(step):
@@ -49,12 +44,6 @@ def _target_id(step):
     for key in ("enemy_focus_target", "target_enemy", "focus_target"):
         if key in env_info:
             return env_info.get(key)
-    actions = step.get("actions", [])
-    if hasattr(actions, "tolist"):
-        actions = actions.tolist()
-    if isinstance(actions, (list, tuple)) and actions:
-        counts = Counter(str(item) for item in actions)
-        return counts.most_common(1)[0][0]
     return None
 
 
@@ -67,49 +56,52 @@ class OpponentFeatureExtractor:
 
         focus_events = 0
         multi_target_events = 0
-        target_events = 0
+        fire_step_events = 0
         low_hp_chase_events = 0
         low_hp_windows = 0
         target_switches = 0
         previous_target = None
         distances = []
         spreads = []
-        damage_deltas = []
+        max_ally_loss = 0.0
+        initial_context = episode.get("initial_context") or {}
+        init_ally_total = max(1.0, _as_float(initial_context.get("ally_health_total")))
 
         for step in steps:
             prev_context = step.get("prev_context", {}) or {}
             curr_context = step.get("curr_context", {}) or {}
 
-            has_opp_targets = "opponent_targets" in curr_context
-            opp_targets = curr_context.get("opponent_targets") if has_opp_targets else None
-            if has_opp_targets:
-                if isinstance(opp_targets, (list, tuple)) and len(opp_targets) > 0:
-                    counts = Counter(str(item) for item in opp_targets)
-                    target, top_count = counts.most_common(1)[0]
-                    target_events += 1
-                    # True focus-fire requires >=2 concurrent attacks on the same target
-                    # (single-missile steps count toward fire_rate, not spurious 100% focus fire)
-                    if len(opp_targets) >= 2:
-                        multi_target_events += 1
-                        if top_count >= 2 and (top_count / len(opp_targets)) >= 0.5:
-                            focus_events += 1
-                    if previous_target is not None and target != previous_target:
-                        target_switches += 1
-                    previous_target = target
+            fire_targets = curr_context.get("opponent_targets")
+            inflight_targets = curr_context.get("opponent_inflight_targets")
+            if not isinstance(fire_targets, (list, tuple)):
+                fire_targets = ()
+            if not isinstance(inflight_targets, (list, tuple)):
+                inflight_targets = ()
+            if fire_targets:
+                fire_step_events += 1
+                fire_counts = Counter(str(item) for item in fire_targets)
+                target = fire_counts.most_common(1)[0][0]
+                if previous_target is not None and target != previous_target:
+                    target_switches += 1
+                previous_target = target
+            if len(fire_targets) >= 2:
+                active, counts = fire_targets, fire_counts
             else:
-                target = _target_id(step)
-                if target is not None:
-                    target_events += 1
-                    actions = step.get("actions", [])
-                    if hasattr(actions, "tolist"):
-                        actions = actions.tolist()
-                    if isinstance(actions, (list, tuple)) and actions:
-                        top_count = Counter(str(item) for item in actions).most_common(1)[0][1]
-                        if top_count / max(1, len(actions)) >= 0.5:
-                            focus_events += 1
-                    if previous_target is not None and target != previous_target:
-                        target_switches += 1
-                    previous_target = target
+                active = inflight_targets
+                counts = Counter(str(item) for item in active) if len(active) >= 2 else None
+            if counts is not None:
+                top_count = counts.most_common(1)[0][1]
+                multi_target_events += 1
+                if top_count >= 2 and top_count / len(active) >= 0.5:
+                    focus_events += 1
+
+            prev_ally_total = _as_float(prev_context.get("ally_health_total"), None)
+            curr_ally_total = _as_float(curr_context.get("ally_health_total"), None)
+            init_ally_total = max(init_ally_total, prev_ally_total or 0.0, curr_ally_total or 0.0)
+            ally_loss = 0.0
+            if prev_ally_total is not None and curr_ally_total is not None:
+                ally_loss = prev_ally_total - curr_ally_total
+                max_ally_loss = max(max_ally_loss, ally_loss)
 
             ally_hp = _as_float(curr_context.get("ally_health_fraction"), None)
             enemy_hp = _as_float(curr_context.get("enemy_health_fraction"), None)
@@ -117,42 +109,31 @@ class OpponentFeatureExtractor:
                 diagnostics.append("missing_ally_health_fraction")
             if enemy_hp is None:
                 diagnostics.append("missing_enemy_health_fraction")
-            if ally_hp is not None and ally_hp < 0.35:
+            if ally_hp is not None and ally_hp < 0.6:
                 low_hp_windows += 1
-                enemy_delta = _as_float(prev_context.get("enemy_health_total")) - _as_float(
-                    curr_context.get("enemy_health_total")
-                )
-                opp_pursuing = bool(opp_targets) if has_opp_targets else False
-                if enemy_delta > 0.0 or opp_pursuing:
+                if ally_loss > 0.0 or fire_targets or inflight_targets:
                     low_hp_chase_events += 1
 
             distance = _distance_proxy(curr_context)
             if distance is None:
                 diagnostics.append("missing_engage_distance_proxy")
             else:
-                distances.append(distance)
+                distances.append(min(1.0, max(0.0, distance)))
 
             spread = _spread_proxy(curr_context)
             if spread is None:
                 diagnostics.append("missing_formation_spread_proxy")
             else:
-                spreads.append(spread)
+                spreads.append(min(1.0, max(0.0, spread)))
 
-            damage_delta = _as_float(prev_context.get("enemy_health_total")) - _as_float(
-                curr_context.get("enemy_health_total")
-            )
-            if damage_delta > 0:
-                damage_deltas.append(damage_delta)
-
-        focus_denom = multi_target_events if multi_target_events > 0 else max(1, target_events)
         features = {
-            "focus_fire_rate": focus_events / focus_denom if target_events > 0 else 0.0,
+            "focus_fire_rate": focus_events / multi_target_events if multi_target_events else 0.0,
             "low_hp_chase_ratio": low_hp_chase_events / max(1, low_hp_windows),
-            "target_switch_rate": target_switches / max(1, target_events - 1),
+            "target_switch_rate": target_switches / max(1, fire_step_events - 1),
             "engage_distance_proxy": sum(distances) / len(distances) if distances else 0.0,
             "formation_spread_proxy": sum(spreads) / len(spreads) if spreads else 0.0,
-            "damage_burst_window_proxy": max(damage_deltas) if damage_deltas else 0.0,
-            "opponent_fire_rate": target_events / max(1, len(steps)),
+            "damage_burst_window_proxy": min(1.0, max_ally_loss / init_ally_total),
+            "opponent_fire_rate": fire_step_events / max(1, len(steps)),
             "diagnostics": sorted(set(diagnostics)),
         }
         return features
@@ -164,7 +145,7 @@ class OpponentFeatureExtractor:
             return {"episodes": 0, "means": {}, "diagnostics": ["no_opponent_features"]}
         means = {}
         for key in FEATURE_KEYS:
-            values = [_as_float(row.get(key)) for row in rows]
+            values = [min(1.0, max(0.0, _as_float(row.get(key)))) for row in rows]
             means[key] = sum(values) / len(values)
         diagnostics = sorted(
             set(item for row in rows for item in row.get("diagnostics", []))

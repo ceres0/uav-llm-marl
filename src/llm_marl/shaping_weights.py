@@ -93,7 +93,7 @@ def _extract_raw_weight_vector(raw):
             raise ValueError(f"shaping_weights[{idx}] is invalid ({item!r})")
         try:
             val = float(item)
-        except (TypeError, ValueError) as exc:
+        except (TypeError, ValueError, OverflowError) as exc:
             raise ValueError(f"shaping_weights[{idx}] is not numeric ({item!r})") from exc
         if not math.isfinite(val):
             raise ValueError(f"shaping_weights[{idx}] is non-finite ({val})")
@@ -236,7 +236,7 @@ class ShapingWeightManager:
         cfg = dict(pbrs_cfg or {})
         self.enabled = bool(cfg.get("enabled", False))
         self.source = str(cfg.get("weights_source", "llm") or "llm").strip().lower()
-        self.eta = float(cfg.get("eta", 0.25))
+        self.eta = float(cfg.get("eta", 0.55))
         self.eta = min(1.0, max(0.0, self.eta))
         self.w_min = float(cfg.get("w_min", 0.05))
         self.w_max = float(cfg.get("w_max", 0.70))
@@ -263,7 +263,7 @@ class ShapingWeightManager:
         }
         self.history = []
 
-    def current_shaping_weights(self):
+    def current_shaping_weights(self, opponent_spec=None):
         return list(self.weights)
 
     def _sample_dirichlet_weights(self):
@@ -304,6 +304,7 @@ class ShapingWeightManager:
         self.stats["updates"] += 1
         status = "ok"
         detail = ""
+        llm_raw = None
 
         if self.source == "uniform":
             target = list(UNIFORM_WEIGHTS)
@@ -331,6 +332,7 @@ class ShapingWeightManager:
             if status in self.stats:
                 self.stats[status] += 1
             if status != "fallback":
+                llm_raw = _extract_raw_weight_vector(llm_raw_weights)
                 self.weights = self._apply_ema(target)
         else:
             raise ValueError(f"Unknown pbrs weights_source: {self.source}")
@@ -342,6 +344,7 @@ class ShapingWeightManager:
         self.last_status = status
         self.last_rationale = str(rationale or "")
 
+        projected = [round(float(x), 6) for x in target]
         record = {
             "episode_count": int(episode_count),
             "t_env": int(t_env),
@@ -356,7 +359,9 @@ class ShapingWeightManager:
                     else ""
                 )
             ),
-            "raw_weights": [round(float(x), 6) for x in target],
+            "llm_raw_weights": llm_raw,
+            "raw_weights": list(projected),
+            "projected_weights": projected,
             "ema_weights": [round(float(x), 6) for x in self.weights],
             "status": status,
             "detail": detail,

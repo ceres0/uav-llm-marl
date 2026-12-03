@@ -17,7 +17,7 @@ def parse_opponent_spec(spec):
     Supported forms:
       - "attack" / "random_attack" / "explore" / "random" / "still" -> rule opponent
       - "rule:<rule_name>" -> rule opponent
-      - "policy:<path>" or "policy:<path>@<step>" -> neural policy checkpoint
+      - "policy:<path>[@<step>|@latest|@best]" -> neural policy checkpoint
         Optional query suffix "?eps=0.05" sets execution epsilon.
     """
     raw = str(spec or "rule:attack").strip()
@@ -36,7 +36,9 @@ def parse_opponent_spec(spec):
         if "@" in body:
             path_part, step_part = body.rsplit("@", 1)
             step_str = step_part.strip().lower()
-            if step_str and step_str != "latest":
+            if step_str == "best":
+                step = "best"
+            elif step_str and step_str != "latest":
                 step = int(step_str)
             body = path_part.strip()
         return {
@@ -62,6 +64,11 @@ def parse_opponent_spec(spec):
 def resolve_agent_checkpoint_file(path, step=None):
     """Resolve a run directory, step directory, or direct agent.th file."""
     path = os.path.abspath(os.path.expanduser(str(path)))
+    if step == "best":
+        best = os.path.join(path, "best", "agent.th")
+        if not os.path.isfile(best):
+            raise FileNotFoundError(f"Best policy checkpoint does not exist: {best}")
+        return best
     if os.path.isfile(path):
         return path
 

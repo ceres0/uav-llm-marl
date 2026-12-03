@@ -3,7 +3,7 @@ import os
 import random
 
 
-DEFAULT_P1_RULES = ["rule:attack", "rule:random_attack", "rule:explore"]
+DEFAULT_P1_RULES = ["rule:attack", "rule:focus_fire", "rule:kiting"]
 DEFAULT_WARMUP_RULES = ["rule:still", "rule:random"]
 
 
@@ -31,7 +31,9 @@ class OpponentPool:
         ).strip()
 
         # P1 settings
-        rules = cfg.get("rules") or list(DEFAULT_P1_RULES)
+        rules = cfg.get("rules")
+        if rules is None:
+            rules = DEFAULT_P1_RULES
         if isinstance(rules, str):
             rules = [r.strip() for r in rules.split(",") if r.strip()]
         self.rules = [
@@ -45,10 +47,9 @@ class OpponentPool:
             r if (r.startswith("rule:") or r.startswith("policy:")) else f"rule:{r}"
             for r in holdout
         }
-        if holdout_norm:
-            self.rules = [r for r in self.rules if r not in holdout_norm]
+        self.rules = [r for r in self.rules if r not in holdout_norm]
         if not self.rules:
-            self.rules = [self.default_spec]
+            raise ValueError("opponent_pool.rules is empty after applying holdout_rules")
 
         warmup_rules = cfg.get("warmup_rules")
         if warmup_rules is None:
@@ -59,6 +60,7 @@ class OpponentPool:
             r if (r.startswith("rule:") or r.startswith("policy:")) else f"rule:{r}"
             for r in warmup_rules
         ]
+        self.warmup_rules = [r for r in self.warmup_rules if r not in holdout_norm]
         self.warmup_episodes = max(0, int(cfg.get("warmup_episodes", 0) or 0))
         self.switch_interval = max(1, int(cfg.get("switch_interval", 256) or 256))
         self.p1_random_order = bool(cfg.get("random_order", False))

@@ -34,7 +34,9 @@ from envs.maca_codec import SideCodec  # noqa: E402
 from envs.maca_policy_opponent import (  # noqa: E402
     PolicyOpponent,
     parse_opponent_spec,
+    resolve_agent_checkpoint_file,
 )
+from envs.maca_rule_opponents import create_rule_opponent  # noqa: E402
 from envs.maca_wrapper import MAP_ALIASES, _find_maca_root  # noqa: E402
 
 
@@ -56,7 +58,7 @@ def _make_side_controller(
     parsed = parse_opponent_spec(spec)
     if parsed["kind"] == "rule":
         obs_builder = RuleObsConstructCls(size_x, size_y, n_det, n_fgt)
-        agent = RuleOpponentCls(rule_set=parsed["rule_set"], seed=seed)
+        agent = create_rule_opponent(RuleOpponentCls, rule_set=parsed["rule_set"], seed=seed)
         agent.set_map_info(
             size_x, size_y, n_det, n_fgt, enemy_total_num=n_enemy_total
         )
@@ -522,8 +524,22 @@ def compute_alpha_rank(score_mat, alpha=10.0, m_pop=50):
     return pi / max(1e-15, pi.sum())
 
 
-def auto_discover_competitors(map_name, models_dir, include_rules=True):
-    """Discover latest checkpoints for `map_name` under `models_dir` plus rule anchors."""
+def _checkpoint_step(agent_file):
+    directory = os.path.dirname(agent_file)
+    name = os.path.basename(directory)
+    if name.isdigit():
+        return int(name)
+    if name == "best":
+        try:
+            with open(os.path.join(directory, "best_meta.json"), encoding="utf-8") as fh:
+                return int(json.load(fh)["t_env"])
+        except FileNotFoundError:
+            return None
+    return None
+
+
+def auto_discover_competitors(map_name, models_dir, include_rules=True, prefer_best=False):
+    """Discover checkpoints for `map_name` under `models_dir` plus rule anchors."""
     competitors = []
     if os.path.isdir(models_dir):
         for name in sorted(os.listdir(models_dir)):
@@ -537,20 +553,26 @@ def auto_discover_competitors(map_name, models_dir, include_rules=True):
                 for d in os.listdir(full)
                 if d.isdigit() and os.path.isfile(os.path.join(full, d, "agent.th"))
             ]
-            if not steps:
+            best_file = os.path.join(full, "best", "agent.th")
+            if prefer_best and os.path.isfile(best_file):
+                step = "best"
+                checkpoint_step = _checkpoint_step(best_file)
+            elif steps:
+                step = checkpoint_step = max(steps)
+            else:
                 continue
-            latest = max(steps)
             short_label = name.split("_seed")[0]
             competitors.append(
                 {
-                    "name": short_label,
+                    "name": name,
                     "group": short_label,
                     "kind": "policy",
-                    "spec": f"policy:{full}@{latest}",
+                    "spec": f"policy:{full}@{step}",
+                    "checkpoint_step": checkpoint_step,
                 }
             )
     if include_rules:
-        for rule in ("attack", "random_attack", "explore"):
+        for rule in ("attack", "focus_fire", "kiting", "random_attack"):
             competitors.append(
                 {
                     "name": f"rule:{rule}",
@@ -637,15 +659,56 @@ def plot_crossplay_heatmap(report, out_png):
     plt.close(fig)
 
 
-def _normalize_competitors(competitors):
+def _normalize_competitors(competitors, epsilon=0.0):
     normalized = []
     for entry in competitors:
         entry = dict(entry)
-        if "kind" not in entry:
-            is_rule = str(entry.get("spec", "")).strip().startswith("rule:")
-            entry["kind"] = "rule" if is_rule else "policy"
+        parsed = parse_opponent_spec(entry["spec"])
+        entry.setdefault("kind", parsed["kind"])
+        entry.update(resolved_checkpoint=None, checkpoint_step=None, effective_epsilon=0.0)
+        if parsed["kind"] == "policy":
+            agent_file = resolve_agent_checkpoint_file(parsed["path"], parsed["step"])
+            entry["resolved_checkpoint"] = os.path.realpath(agent_file)
+            entry["checkpoint_step"] = _checkpoint_step(agent_file)
+            effective_epsilon = parsed["epsilon"] if parsed["epsilon"] is not None else float(epsilon)
+            if not 0.0 <= effective_epsilon <= 1.0:
+                raise ValueError(f"Invalid epsilon for {entry['name']}: {effective_epsilon}")
+            entry["effective_epsilon"] = effective_epsilon
         normalized.append(entry)
     return normalized
+
+
+def _summarize_groups(competitors, leaderboard, score_rate, games_mat, elo, nash_avg):
+    groups = {}
+    for index, entry in enumerate(competitors):
+        groups.setdefault(entry.get("group", entry["name"]), []).append(index)
+
+    by_group = {}
+    for group, indices in groups.items():
+        row = {
+            "n_members": len(indices),
+            "members": [competitors[i]["name"] for i in indices],
+            "elo_mean": round(float(np.mean(elo[indices])), 2),
+            "elo_std": round(float(np.std(elo[indices])), 2),
+            "nash_avg_score_mean": round(float(np.mean(nash_avg[indices])), 4),
+        }
+        for stat in ("mean_score", "mean_winrate"):
+            for kind in ("policies", "rules"):
+                key = f"{stat}_vs_{kind}"
+                values = [leaderboard[i][key] for i in indices if leaderboard[i][key] is not None]
+                row[key] = round(float(np.mean(values)), 4) if values else None
+        by_group[group] = row
+
+    matrix = []
+    for group, indices in groups.items():
+        row = []
+        for other_group, other_indices in groups.items():
+            pair_indices = np.ix_(indices, other_indices)
+            played = games_mat[pair_indices] > 0
+            scores = score_rate[pair_indices][played]
+            row.append(round(float(scores.mean()), 4) if group != other_group and scores.size else None)
+        matrix.append(row)
+    return by_group, {"groups": list(groups), "score_rate": matrix}
 
 
 def run_tournament(
@@ -662,7 +725,7 @@ def run_tournament(
     maca_path=None,
     n_boot=300,
 ):
-    competitors = _normalize_competitors(competitors)
+    competitors = _normalize_competitors(competitors, epsilon)
     n = len(competitors)
     tasks = []
     task_id = 0
@@ -784,6 +847,9 @@ def run_tournament(
                 "mean_winrate_vs_rules": None if math.isnan(vs_rule_wr) else round(vs_rule_wr, 4),
             }
         )
+    by_group, group_score_matrix = _summarize_groups(
+        competitors, leaderboard, score_rate, games_mat, elo, nash_avg
+    )
     leaderboard.sort(key=lambda row: row["elo"], reverse=True)
 
     return {
@@ -809,6 +875,8 @@ def run_tournament(
             "alpha_rank": [round(float(x), 4) for x in alpha_pi],
         },
         "leaderboard": leaderboard,
+        "by_group": by_group,
+        "group_score_matrix": group_score_matrix,
         "matrices": {
             "games": games_mat.tolist(),
             "wins": wins_mat.tolist(),
@@ -836,6 +904,7 @@ def main():
         help="Models dir for auto-discovery when --manifest is omitted",
     )
     parser.add_argument("--no-rules", action="store_true", help="Exclude rule anchors in auto-discovery")
+    parser.add_argument("--prefer-best", action="store_true", help="Prefer best/ checkpoints in auto-discovery")
     parser.add_argument("--episodes-per-side", type=int, default=50)
     parser.add_argument("--epsilon", type=float, default=0.0)
     parser.add_argument("--seed", type=int, default=42)
@@ -851,7 +920,8 @@ def main():
             competitors = json.load(fh)
     else:
         competitors = auto_discover_competitors(
-            args.map_name, args.models_dir, include_rules=not args.no_rules
+            args.map_name, args.models_dir, include_rules=not args.no_rules,
+            prefer_best=args.prefer_best,
         )
 
     if len(competitors) < 2:

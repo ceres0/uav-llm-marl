@@ -99,6 +99,9 @@ class NQLearner:
         if getattr(self.args, "standardise_rewards", False):
             rew_shape = (1,) if self.args.common_reward else (self.n_agents,)
             self.rew_ms = RunningMeanStd(shape=rew_shape, device=self.device)
+        self.ret_ms = None
+        if getattr(self.args, "standardise_returns", False):
+            self.ret_ms = RunningMeanStd(shape=(1,), device=self.device)
         self.pbrs = LearnerPBRSHelper(args, device=self.device)
 
     def set_pbrs_weight_provider(self, provider):
@@ -108,13 +111,15 @@ class NQLearner:
         rewards = batch["reward"][:, :-1]
         actions = batch["actions"][:, :-1]
         terminated = batch["terminated"][:, :-1].float()
-        mask = batch["filled"][:, :-1].float()
+        # The last filled slot is the bootstrap state of each episode.
+        filled = batch["filled"].float()
+        mask = filled[:, :-1] * filled[:, 1:]
         mask[:, 1:] = mask[:, 1:] * (1 - terminated[:, :-1])
         avail_actions = batch["avail_actions"]
         has_opp_profile = "opp_profile" in batch.scheme
 
         if self.rew_ms is not None:
-            self.rew_ms.update(rewards)
+            self.rew_ms.update(rewards, mask=mask)
             rewards = (rewards - self.rew_ms.mean) / th.sqrt(self.rew_ms.var)
 
         r_pbrs, pbrs_stats = self.pbrs.compute_shaping_bonus(
@@ -156,8 +161,8 @@ class NQLearner:
             target_max_qvals = th.gather(target_mac_out, 3, cur_max_actions).squeeze(3)
 
             w_mix_full = (
-                self.pbrs.weights_tensor(
-                    batch.batch_size, batch["state"].size(1), batch["state"]
+                self.pbrs.mixer_weights_tensor(
+                    batch, batch.max_seq_length, t_env, batch["state"]
                 )
                 if isinstance(self.target_mixer, OAQMixer)
                 and getattr(self.target_mixer, "pbrs_weight_dim", 0) > 0
@@ -174,6 +179,10 @@ class NQLearner:
             else:
                 target_max_qvals = self.target_mixer(target_max_qvals, batch["state"])
 
+            if self.ret_ms is not None:
+                ret_std = th.sqrt(self.ret_ms.var)
+                target_max_qvals = target_max_qvals * ret_std + self.ret_ms.mean
+
             td_lambda = getattr(self.args, "td_lambda", 0.6)
             if getattr(self.args, "q_lambda", False):
                 qvals = th.gather(target_mac_out, 3, batch["actions"]).squeeze(3)
@@ -186,6 +195,8 @@ class NQLearner:
                     )
                 else:
                     qvals = self.target_mixer(qvals, batch["state"])
+                if self.ret_ms is not None:
+                    qvals = qvals * ret_std + self.ret_ms.mean
                 targets = build_q_lambda_targets(
                     rewards,
                     terminated,
@@ -205,6 +216,10 @@ class NQLearner:
                     self.args.gamma,
                     td_lambda,
                 )
+
+        if self.ret_ms is not None:
+            self.ret_ms.update(targets, mask=mask)
+            targets = (targets - self.ret_ms.mean) / th.sqrt(self.ret_ms.var)
 
         if isinstance(self.mixer, OAQMixer):
             w_mix = (

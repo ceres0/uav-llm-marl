@@ -15,11 +15,19 @@ class RunningMeanStd(object):
         self.var = torch.ones(shape, dtype=torch.float32, device=device)
         self.count = epsilon
 
-    def update(self, arr):
+    def update(self, arr, mask=None):
         arr = arr.reshape(-1, arr.size(-1))
+        if mask is not None:
+            arr = arr[mask.reshape(-1) > 0]
+            if arr.size(0) == 0:
+                return
         batch_mean = torch.mean(arr, dim=0)
-        batch_var = torch.var(arr, dim=0)
         batch_count = arr.shape[0]
+        batch_var = (
+            torch.zeros_like(batch_mean)
+            if mask is not None and batch_count == 1
+            else torch.var(arr, dim=0)
+        )
         self.update_from_moments(batch_mean, batch_var, batch_count)
 
     def update_from_moments(self, batch_mean, batch_var, batch_count: int):

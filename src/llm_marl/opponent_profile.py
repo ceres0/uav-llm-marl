@@ -1,10 +1,22 @@
 import json
+import math
 import os
 import random
 from dataclasses import dataclass
 
 from .opponent_features import FEATURE_KEYS
 
+
+BEHAVIOR_VECTOR_KEYS = [
+    "focus_fire",
+    "endgame_pressure",
+    "target_switching",
+    "engage_distance",
+    "formation_spread",
+    "burst_threat",
+    "fire_tempo",
+    "retreat_bias",
+]
 
 STYLE_TO_VECTOR = {
     "unknown": [0.0, 0.0, 0.0, 0.0],
@@ -19,7 +31,7 @@ STYLE_TO_LABEL = {
     "aggressive_focus_fire": 1,
     "evasive_kiting": 2,
     "scattered_target_switching": 3,
-    "balanced": 0,
+    "balanced": 4,
 }
 
 STYLE_CATALOG = set(STYLE_TO_VECTOR)
@@ -60,13 +72,11 @@ STYLE_ALIASES = {
 def _clamp01(val):
     try:
         v = float(val or 0.0)
-    except (TypeError, ValueError):
+    except (TypeError, ValueError, OverflowError):
         return 0.0
-    if v < 0.0:
+    if not math.isfinite(v):
         return 0.0
-    if v > 1.0:
-        return 1.0
-    return v
+    return min(1.0, max(0.0, v))
 
 
 @dataclass
@@ -176,17 +186,14 @@ class OpponentProfileGenerator:
         style = normalize_opponent_style(style)
         if confidence is None:
             confidence = 0.25 if style == "unknown" else 0.6
-        base_vec = list(STYLE_TO_VECTOR.get(style, STYLE_TO_VECTOR["unknown"]))
-        if mode == "heuristic" and feature_summary and feature_summary.get("means"):
-            means = feature_summary["means"]
-            base_vec.extend(
-                [
-                    _clamp01(means.get("focus_fire_rate", 0.0)),
-                    _clamp01(means.get("low_hp_chase_ratio", 0.0)),
-                    _clamp01(means.get("target_switch_rate", 0.0)),
-                    _clamp01(means.get("engage_distance_proxy", 0.0)),
-                ]
-            )
+        if mode == "random":
+            base_vec = STYLE_TO_VECTOR[style]
+        else:
+            means = (feature_summary or {}).get("means") or {}
+            base_vec = [_clamp01(means.get(key)) for key in FEATURE_KEYS]
+            distance = base_vec[3]
+            fire_rate = base_vec[6]
+            base_vec.append(distance * (1.0 - min(1.0, fire_rate * 2.0)))
         return OpponentProfile(
             opponent_style=style,
             behavior_vector=self._fit_vector(base_vec),
@@ -198,27 +205,32 @@ class OpponentProfileGenerator:
         )
 
     def _classify(self, feature_summary):
-        means = feature_summary.get("means", {}) if feature_summary else {}
-        focus = float(means.get("focus_fire_rate", 0.0) or 0.0)
-        chase = float(means.get("low_hp_chase_ratio", 0.0) or 0.0)
-        switch = float(means.get("target_switch_rate", 0.0) or 0.0)
-        distance = float(means.get("engage_distance_proxy", 0.0) or 0.0)
-        fire_rate = means.get("opponent_fire_rate")
-        # Non-aggressive / non-firing opponents (e.g., rule:explore, rule:random)
-        if fire_rate is not None and float(fire_rate) < 0.05:
+        means = (feature_summary or {}).get("means") or {}
+        focus = _clamp01(means.get("focus_fire_rate"))
+        switch = _clamp01(means.get("target_switch_rate"))
+        distance = _clamp01(means.get("engage_distance_proxy"))
+        fire_rate = _clamp01(means.get("opponent_fire_rate"))
+        has_fire_rate = means.get("opponent_fire_rate") is not None
+        if has_fire_rate and fire_rate < 0.015:
             return "evasive_kiting", 0.75
-        if focus >= 0.6 or chase >= 0.5:
-            return "aggressive_focus_fire", min(0.95, 0.5 + max(focus, chase) / 2)
+        if distance >= 0.48 or (distance >= 0.36 and has_fire_rate and fire_rate < 0.12):
+            return "evasive_kiting", min(0.85, 0.45 + distance / 2)
+        if focus >= 0.55 or (fire_rate >= 0.12 and distance <= 0.36 and focus >= 0.35):
+            return "aggressive_focus_fire", min(0.95, 0.5 + focus / 2)
         if switch >= 0.45:
             return "scattered_target_switching", min(0.9, 0.5 + switch / 2)
-        if distance >= 0.45 or (fire_rate is not None and float(fire_rate) < 0.18 and distance >= 0.34):
-            return "evasive_kiting", min(0.85, 0.45 + distance / 2)
         if any(key in means for key in FEATURE_KEYS):
             return "balanced", 0.5
         return "unknown", 0.2
 
     def _fit_vector(self, vector):
-        values = [float(item) for item in vector]
+        try:
+            values = [float(item) for item in vector]
+        except (TypeError, ValueError, OverflowError) as exc:
+            raise ValueError("behavior_vector must contain numeric values") from exc
+        if not all(math.isfinite(value) for value in values):
+            raise ValueError("behavior_vector must contain finite values")
+        values = [_clamp01(value) for value in values]
         if len(values) >= self.vector_dim:
             return values[: self.vector_dim]
         return values + [0.0] * (self.vector_dim - len(values))
@@ -262,19 +274,19 @@ def _style_key(style):
 
 def _style_from_behavior_vector(vector):
     try:
-        values = [float(item) for item in vector]
-    except (TypeError, ValueError):
+        values = OpponentProfileGenerator()._fit_vector(vector)
+    except ValueError:
         return "unknown"
-    if not values or max(abs(item) for item in values) <= 0.2:
-        return "unknown"
+    if max(values) <= 0.2:
+        return "balanced"
     max_index = max(range(len(values)), key=lambda index: values[index])
     if max_index == 2:
         return "scattered_target_switching"
     if max_index in {3, 7}:
         return "evasive_kiting"
-    if max_index == 6:
-        return "balanced"
-    return "aggressive_focus_fire"
+    if max_index in {0, 5, 6}:
+        return "aggressive_focus_fire"
+    return "balanced"
 
 
 def validate_profile_payload(payload):

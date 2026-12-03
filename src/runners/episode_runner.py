@@ -1,5 +1,6 @@
 # Modified from EPyMARL for OA-QMIX and LLM-OA-QMIX.
 from functools import partial
+import re
 
 import numpy as np
 
@@ -8,13 +9,90 @@ from envs import REGISTRY as env_REGISTRY
 from envs import register_smac, register_smacv2
 
 
-class EpisodeRunner:
+def _normalize_test_specs(test_opponent_spec, test_opponent_specs, default_spec):
+    for value in (test_opponent_specs, test_opponent_spec, default_spec):
+        if value is None:
+            continue
+        if isinstance(value, str):
+            value = value.split(",")
+        if not isinstance(value, (list, tuple)) or not all(
+            isinstance(spec, str) for spec in value
+        ):
+            raise ValueError("Test opponent specs must be a string or a list of strings")
+        specs = list(dict.fromkeys(spec.strip() for spec in value if spec.strip()))
+        if specs:
+            return specs
+    return ["rule:attack"]
+
+
+class _TestOpponentEvaluation:
+    def set_opponent_pool(
+        self, opponent_pool, test_opponent_spec=None, test_opponent_specs=None
+    ):
+        self.opponent_pool = opponent_pool
+        self.test_opponent_specs = _normalize_test_specs(
+            test_opponent_spec,
+            test_opponent_specs,
+            getattr(opponent_pool, "default_spec", None),
+        )
+        self.test_opponent_spec = self.test_opponent_specs[0]
+        self._use_test_opponents = opponent_pool is not None or bool(
+            test_opponent_spec or test_opponent_specs
+        )
+        self._test_ep_cursor = 0
+        self._test_opp_stats = {}
+        self.last_test_summary = None
+
+    def _next_test_specs(self, count):
+        specs = self.test_opponent_specs
+        start = self._test_ep_cursor
+        self._test_ep_cursor += count
+        return [specs[i % len(specs)] for i in range(start, start + count)]
+
+    def _record_test_opponent(self, spec, info, episode_return):
+        if spec is None:
+            return
+        stats = self._test_opp_stats.setdefault(
+            spec, {"games": 0, "wins": 0, "draws": 0, "returns": []}
+        )
+        stats["games"] += 1
+        stats["wins"] += int(info.get("battle_won", 0))
+        stats["draws"] += int(info.get("battle_draw", 0))
+        stats["returns"].append(float(np.sum(episode_return)))
+
+    def _finish_test_summary(self, returns, stats):
+        by_opponent = {}
+        for spec, entry in self._test_opp_stats.items():
+            games = entry["games"]
+            by_opponent[spec] = {
+                "games": games,
+                "win_rate": entry["wins"] / games,
+                "draw_rate": entry["draws"] / games,
+                "return_mean": float(np.mean(entry["returns"])),
+            }
+            if len(self._test_opp_stats) > 1:
+                label = re.sub(r"[^a-zA-Z0-9]", "_", spec)
+                self.logger.log_stat(
+                    f"test_wr_{label}", by_opponent[spec]["win_rate"], self.t_env
+                )
+        self.last_test_summary = {
+            "t_env": self.t_env,
+            "battle_won_mean": float(stats.get("battle_won", 0) / stats["n_episodes"]),
+            "battle_draw_mean": float(stats.get("battle_draw", 0) / stats["n_episodes"]),
+            "return_mean": float(np.mean([np.sum(value) for value in returns])),
+            "by_opponent": by_opponent,
+        }
+        self._test_ep_cursor = 0
+        self._test_opp_stats.clear()
+
+
+class EpisodeRunner(_TestOpponentEvaluation):
     def __init__(self, args, logger):
         self.args = args
         self.logger = logger
         self.card_runtime = None
-        self.opponent_pool = None
-        self.test_opponent_spec = None
+        self.pbrs_weight_provider = None
+        self.set_opponent_pool(None)
         self._active_opponent_spec = None
         self.batch_size = self.args.batch_size_run
         assert self.batch_size == 1
@@ -68,9 +146,8 @@ class EpisodeRunner:
     def set_card_runtime(self, card_runtime):
         self.card_runtime = card_runtime
 
-    def set_opponent_pool(self, opponent_pool, test_opponent_spec=None):
-        self.opponent_pool = opponent_pool
-        self.test_opponent_spec = test_opponent_spec
+    def set_pbrs_weight_provider(self, provider):
+        self.pbrs_weight_provider = provider
 
     def _opponent_batch_fields(self):
         if "opp_profile" not in self.batch.scheme:
@@ -85,14 +162,18 @@ class EpisodeRunner:
             return {"opp_profile": [profile]}
         profile = None
         if self.card_runtime is not None:
-            profile = self.card_runtime.current_opponent_profile_vector()
+            profile = self.card_runtime.current_opponent_profile_vector(
+                opponent_spec=self._active_opponent_spec
+            )
         if profile is None:
             profile = [0.0] * int(getattr(self.args, "opp_profile_dim", 0) or 0)
         fields = {"opp_profile": [profile]}
         if "opp_label_mask" in self.batch.scheme:
             labels = None
             if self.card_runtime is not None:
-                labels = self.card_runtime.current_opponent_aux_labels()
+                labels = self.card_runtime.current_opponent_aux_labels(
+                    opponent_spec=self._active_opponent_spec
+                )
             if labels is None:
                 labels = {
                     "opp_style_label": (0,),
@@ -105,21 +186,22 @@ class EpisodeRunner:
 
     def reset(self, test_mode=False):
         self.batch = self.new_batch()
-        opts = None
-        if self.opponent_pool is not None:
-            if test_mode:
-                spec = self.test_opponent_spec or self.opponent_pool.default_spec
-            else:
-                spec = self.opponent_pool.sample_for_episode()
-            self._active_opponent_spec = spec
-            opts = {"opponent_spec": spec}
-        if opts is not None:
+        spec = None
+        if test_mode and self._use_test_opponents:
+            spec = self._next_test_specs(1)[0]
+        elif not test_mode and self.opponent_pool is not None:
+            spec = self.opponent_pool.sample_for_episode()
+        self._active_opponent_spec = spec
+        if spec is not None:
             try:
-                self.env.reset(options=opts)
+                self.env.reset(options={"opponent_spec": spec})
             except TypeError:
                 self.env.reset()
         else:
             self.env.reset()
+        self._active_opponent_spec = (
+            getattr(self.env, "opponent_spec", None) or self._active_opponent_spec
+        )
         self.t = 0
 
     def run(self, test_mode=False):
@@ -128,6 +210,9 @@ class EpisodeRunner:
             if hasattr(self.card_runtime, "set_t_env"):
                 self.card_runtime.set_t_env(self.t_env)
             current_card_context = self.env.get_card_context()
+            self._active_opponent_spec = (
+                current_card_context.get("opponent_spec") or self._active_opponent_spec
+            )
             self.card_runtime.start_episode(
                 env_id=0,
                 metadata=self.env.get_card_env_descriptor(),
@@ -154,6 +239,14 @@ class EpisodeRunner:
             if include_phi:
                 pre_transition_data["phi"] = [self.env.get_potential()]
             pre_transition_data.update(self._opponent_batch_fields())
+            if self.t == 0 and "pbrs_weights" in self.batch.scheme:
+                provider = self.pbrs_weight_provider or self.card_runtime
+                if provider is not None:
+                    pre_transition_data["pbrs_weights"] = [
+                        provider.current_shaping_weights(
+                            opponent_spec=self._active_opponent_spec
+                        )
+                    ]
 
             self.batch.update(pre_transition_data, ts=self.t)
 
@@ -196,6 +289,8 @@ class EpisodeRunner:
 
         if self.card_runtime is not None:
             self.card_runtime.finish_episode(0, env_info)
+        if test_mode:
+            self._record_test_opponent(self._active_opponent_spec, env_info, episode_return)
         if self.opponent_pool is not None and not test_mode:
             self.opponent_pool.record_outcome(
                 self._active_opponent_spec,
@@ -237,8 +332,9 @@ class EpisodeRunner:
 
         cur_returns.append(episode_return)
 
-        if test_mode and (len(self.test_returns) == self.args.test_nepisode):
-            self._log(cur_returns, cur_stats, log_prefix)
+        if test_mode:
+            if len(self.test_returns) == self.args.test_nepisode:
+                self._log(cur_returns, cur_stats, log_prefix)
         elif self.t_env - self.log_train_stats_t >= self.args.runner_log_interval:
             self._log(cur_returns, cur_stats, log_prefix)
             if hasattr(self.mac.action_selector, "epsilon"):
@@ -279,6 +375,8 @@ class EpisodeRunner:
             self.logger.log_stat(
                 prefix + "total_return_std", total_returns.std(), self.t_env
             )
+        if prefix == "test_":
+            self._finish_test_summary(returns, stats)
         returns.clear()
 
         for k, v in stats.items():

@@ -8,16 +8,18 @@ import numpy as np
 from components.episode_buffer import EpisodeBatch
 from envs import REGISTRY as env_REGISTRY
 from envs import register_smac, register_smacv2
+from .episode_runner import _TestOpponentEvaluation
+from .episode_runner import _normalize_test_specs as _normalize_test_specs
 
 
-class ParallelRunner:
+class ParallelRunner(_TestOpponentEvaluation):
     def __init__(self, args, logger):
         self.args = args
         self.logger = logger
         self.card_runtime = None
+        self.pbrs_weight_provider = None
         self.card_contexts = {}
-        self.opponent_pool = None
-        self.test_opponent_spec = None
+        self.set_opponent_pool(None)
         self._active_opponent_specs = {}
         self.batch_size = self.args.batch_size_run
         self.env_start_delay = getattr(self.args, "parallel_env_start_delay", 0.0)
@@ -121,33 +123,40 @@ class ParallelRunner:
     def set_card_runtime(self, card_runtime):
         self.card_runtime = card_runtime
 
-    def set_opponent_pool(self, opponent_pool, test_opponent_spec=None):
-        self.opponent_pool = opponent_pool
-        self.test_opponent_spec = test_opponent_spec
+    def set_pbrs_weight_provider(self, provider):
+        self.pbrs_weight_provider = provider
 
-    def _opponent_batch_fields(self, batch_size):
+    def _opponent_batch_fields(self, env_indices):
         if "opp_profile" not in self.scheme:
             return {}
-        profile = None
-        if self.card_runtime is not None:
-            profile = self.card_runtime.current_opponent_profile_vector()
-        if profile is None:
-            profile = [0.0] * int(getattr(self.args, "opp_profile_dim", 0) or 0)
-        fields = {"opp_profile": [profile for _ in range(batch_size)]}
-        if "opp_label_mask" in self.scheme:
-            labels = None
+        if isinstance(env_indices, int):
+            env_indices = range(env_indices)
+        default_profile = [0.0] * int(getattr(self.args, "opp_profile_dim", 0) or 0)
+        default_labels = {
+            "opp_style_label": (0,),
+            "enemy_focus_target": (0,),
+            "danger_window": (0.0,),
+            "opp_label_mask": [0.0, 0.0, 0.0],
+        }
+        include_labels = "opp_label_mask" in self.scheme
+        fields = {"opp_profile": []}
+        if include_labels:
+            fields.update({key: [] for key in default_labels})
+        for idx in env_indices:
+            spec = self._active_opponent_specs.get(idx)
+            profile = default_profile
             if self.card_runtime is not None:
-                labels = self.card_runtime.current_opponent_aux_labels()
-            if labels is None:
-                labels = {
-                    "opp_style_label": (0,),
-                    "enemy_focus_target": (0,),
-                    "danger_window": (0.0,),
-                    "opp_label_mask": [0.0, 0.0, 0.0],
-                }
-            fields.update(
-                {key: [value for _ in range(batch_size)] for key, value in labels.items()}
-            )
+                candidate = self.card_runtime.current_opponent_profile_vector(opponent_spec=spec)
+                if candidate is not None:
+                    profile = candidate
+            fields["opp_profile"].append(profile)
+            if include_labels:
+                labels = (
+                    self.card_runtime.current_opponent_aux_labels(opponent_spec=spec)
+                    if self.card_runtime is not None else None
+                )
+                for key, value in (labels or default_labels).items():
+                    fields[key].append(value)
         return fields
 
     def get_env_info(self):
@@ -193,18 +202,15 @@ class ParallelRunner:
     def reset(self, test_mode=False):
         self.batch = self.new_batch()
 
-        reset_options = [None for _ in range(self.batch_size)]
-        if self.opponent_pool is not None:
-            if test_mode:
-                spec = self.test_opponent_spec or self.opponent_pool.default_spec
-                reset_options = [{"opponent_spec": spec} for _ in range(self.batch_size)]
-                for idx in range(self.batch_size):
-                    self._active_opponent_specs[idx] = spec
-            else:
-                specs = self.opponent_pool.sample_batch(self.batch_size)
-                reset_options = [{"opponent_spec": s} for s in specs]
-                for idx, s in enumerate(specs):
-                    self._active_opponent_specs[idx] = s
+        specs = [None] * self.batch_size
+        if test_mode and self._use_test_opponents:
+            specs = self._next_test_specs(self.batch_size)
+        elif not test_mode and self.opponent_pool is not None:
+            specs = self.opponent_pool.sample_batch(self.batch_size)
+        self._active_opponent_specs = dict(enumerate(specs))
+        reset_options = [
+            {"opponent_spec": spec} if spec is not None else None for spec in specs
+        ]
 
         for parent_conn, opts in zip(self.parent_conns, reset_options):
             parent_conn.send(("reset", opts))
@@ -213,7 +219,7 @@ class ParallelRunner:
         pre_transition_data = {"state": [], "avail_actions": [], "obs": []}
         if include_phi:
             pre_transition_data["phi"] = []
-        for parent_conn in self.parent_conns:
+        for env_idx, parent_conn in enumerate(self.parent_conns):
             data = parent_conn.recv()
             self._raise_worker_error(data)
             pre_transition_data["state"].append(data["state"])
@@ -221,8 +227,12 @@ class ParallelRunner:
             pre_transition_data["obs"].append(data["obs"])
             if include_phi:
                 pre_transition_data["phi"].append(data["phi"])
+            spec = data.get("card_context", {}).get("opponent_spec") or data.get(
+                "opponent_spec"
+            )
+            if spec:
+                self._active_opponent_specs[env_idx] = spec
             if self.card_runtime is not None:
-                env_idx = len(pre_transition_data["state"]) - 1
                 self.card_contexts[env_idx] = data["card_context"]
                 self.card_runtime.start_episode(
                     env_id=env_idx,
@@ -231,7 +241,16 @@ class ParallelRunner:
                     test_mode=test_mode,
                 )
 
-        pre_transition_data.update(self._opponent_batch_fields(self.batch_size))
+        pre_transition_data.update(self._opponent_batch_fields(range(self.batch_size)))
+        if "pbrs_weights" in self.scheme:
+            provider = self.pbrs_weight_provider or self.card_runtime
+            if provider is not None:
+                pre_transition_data["pbrs_weights"] = [
+                    provider.current_shaping_weights(
+                        opponent_spec=self._active_opponent_specs.get(idx)
+                    )
+                    for idx in range(self.batch_size)
+                ]
         self.batch.update(pre_transition_data, ts=0)
 
         self.t = 0
@@ -302,7 +321,6 @@ class ParallelRunner:
             if self.card_runtime is not None and hasattr(self.card_runtime, "set_t_env"):
                 self.card_runtime.set_t_env(self.t_env)
 
-            next_env_count = 0
             for idx, parent_conn in enumerate(self.parent_conns):
                 if idx in envs_not_terminated:
                     data = parent_conn.recv()
@@ -338,6 +356,12 @@ class ParallelRunner:
                     env_terminated = False
                     if data["terminated"]:
                         final_env_infos.append(data["info"])
+                        if test_mode:
+                            self._record_test_opponent(
+                                self._active_opponent_specs.get(idx),
+                                data["info"],
+                                episode_returns[idx],
+                            )
                         if self.card_runtime is not None:
                             self.card_runtime.finish_episode(idx, data["info"])
                         if self.opponent_pool is not None and not test_mode:
@@ -358,7 +382,6 @@ class ParallelRunner:
                     pre_transition_data["obs"].append(data["obs"])
                     if include_phi:
                         pre_transition_data["phi"].append(data["phi"])
-                    next_env_count += 1
 
             self.batch.update(
                 post_transition_data,
@@ -369,7 +392,7 @@ class ParallelRunner:
 
             self.t += 1
 
-            pre_transition_data.update(self._opponent_batch_fields(next_env_count))
+            pre_transition_data.update(self._opponent_batch_fields(envs_not_terminated))
             self.batch.update(
                 pre_transition_data, bs=envs_not_terminated, ts=self.t, mark_filled=True
             )
@@ -404,8 +427,9 @@ class ParallelRunner:
         n_test_runs = (
             max(1, self.args.test_nepisode // self.batch_size) * self.batch_size
         )
-        if test_mode and (len(self.test_returns) == n_test_runs):
-            self._log(cur_returns, cur_stats, log_prefix)
+        if test_mode:
+            if len(self.test_returns) == n_test_runs:
+                self._log(cur_returns, cur_stats, log_prefix)
         elif self.t_env - self.log_train_stats_t >= self.args.runner_log_interval:
             self._log(cur_returns, cur_stats, log_prefix)
             if hasattr(self.mac.action_selector, "epsilon"):
@@ -446,6 +470,8 @@ class ParallelRunner:
             self.logger.log_stat(
                 prefix + "total_return_std", total_returns.std(), self.t_env
             )
+        if prefix == "test_":
+            self._finish_test_summary(returns, stats)
         returns.clear()
 
         for k, v in stats.items():
@@ -631,6 +657,7 @@ def env_worker(
                     payload["card_env_descriptor"] = env.get_card_env_descriptor()
                 if pbrs_active:
                     payload["phi"] = env.get_potential()
+                    payload["opponent_spec"] = getattr(env, "opponent_spec", None)
                 remote.send(payload)
             elif cmd == "set_opponent":
                 if hasattr(env, "set_opponent"):

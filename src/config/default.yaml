@@ -32,10 +32,11 @@ wandb_save_model: False # Save models to W&B (only done if use_wandb is True and
 save_model: False # Save the models to disk
 save_model_interval: 50000 # Save models after this many timesteps
 save_model_final_only: False # If true, save only one final checkpoint at the end of training
+save_best_model: True # Save the best validation checkpoint when save_model is enabled
 checkpoint_path: "" # Load a checkpoint from this path
 evaluate: False # Evaluate model for test_nepisode episodes and quit (no training)
 render: False # Render the environment when evaluating (only when evaluate == True)
-load_step: 0 # Load model trained on this many timesteps (0 if choose max possible)
+load_step: 0 # Use the latest numbered checkpoint (0), a training step, or "best"
 save_replay: False # Saving the replay of the model loaded from checkpoint_path
 local_results_path: "results" # Path for local results
 
@@ -96,6 +97,8 @@ card:
       refresh_episodes: 4
       min_episodes: 0
       window_episodes: 64
+      per_opponent: True
+      include_heuristic_draft: False
       record_calls: True
       validate_llm_on_init: True
     reward_conditioning:
@@ -126,12 +129,13 @@ pbrs:
   decay_frac: 0.6            # fraction of t_max for linear annealing to 0; null/0/inf disables annealing (A5)
   weights_source: "llm"      # "llm" | "rule" | "uniform" | "random" | "fixed"
   fixed_weights: [0.25, 0.25, 0.25, 0.25]
-  eta: 0.25                  # EMA smoothing factor (1.0 disables EMA for A4)
+  eta: 0.55                  # EMA smoothing factor (1.0 disables EMA for A4)
   w_min: 0.05
   w_max: 0.70
   phi_mode: "revised"        # "revised" (MaCA soft-HP & |A_0|) or "legacy" (A9 binary & |A_t|)
   phi_mask: [1.0, 1.0, 1.0, 1.0] # component ablation mask (A7)
   inject_weights_to_mixer: True  # False disables w injection into OAQMixer (A8)
+  gate_mixer_w_by_lambda: True
   d_opt: 110.0
   sigma_d: 40.0
   d_safe: 180.0
@@ -146,7 +150,8 @@ opponent_pool:
   protocol: "p0"             # "p0" (single rule) | "p1" (switching rules) | "p2" (PFSP population)
   default_spec: "rule:attack"
   test_opponent_spec: "rule:attack"
-  rules: ["rule:attack", "rule:random_attack", "rule:explore"]
+  test_opponent_specs: null
+  rules: ["rule:attack", "rule:focus_fire", "rule:kiting"]
   holdout_rules: []
   warmup_rules: ["rule:still", "rule:random"]
   warmup_episodes: 0

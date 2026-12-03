@@ -81,12 +81,14 @@ class QLearner:
         rewards = batch["reward"][:, :-1]
         actions = batch["actions"][:, :-1]
         terminated = batch["terminated"][:, :-1].float()
-        mask = batch["filled"][:, :-1].float()
+        # The last filled slot is the bootstrap state of each episode.
+        filled = batch["filled"].float()
+        mask = filled[:, :-1] * filled[:, 1:]
         mask[:, 1:] = mask[:, 1:] * (1 - terminated[:, :-1])
         avail_actions = batch["avail_actions"]
 
         if self.args.standardise_rewards:
-            self.rew_ms.update(rewards)
+            self.rew_ms.update(rewards, mask=mask)
             rewards = (rewards - self.rew_ms.mean) / th.sqrt(self.rew_ms.var)
 
         r_pbrs, pbrs_stats = self.pbrs.compute_shaping_bonus(
@@ -150,9 +152,10 @@ class QLearner:
         if self.mixer is not None:
             if isinstance(self.mixer, OAQMixer):
                 w_mix = (
-                    self.pbrs.weights_tensor(
-                        batch.batch_size,
-                        batch["state"][:, :-1].size(1),
+                    self.pbrs.mixer_weights_tensor(
+                        batch,
+                        rewards.size(1),
+                        t_env,
                         batch["state"],
                     )
                     if getattr(self.mixer, "pbrs_weight_dim", 0) > 0
@@ -193,7 +196,7 @@ class QLearner:
         )
 
         if self.args.standardise_returns:
-            self.ret_ms.update(targets)
+            self.ret_ms.update(targets, mask=mask)
             targets = (targets - self.ret_ms.mean) / th.sqrt(self.ret_ms.var)
 
         # Td-error

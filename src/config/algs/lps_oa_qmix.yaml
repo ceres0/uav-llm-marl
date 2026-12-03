@@ -64,15 +64,17 @@ pbrs:
   enabled: True
   mode: "learner"
   clip: 0.0
+  center_phi: "initial"
   lambda0: 2.0
   decay_frac: 0.6
   weights_source: "llm"
-  eta: 0.25
+  eta: 0.55
   w_min: 0.05
   w_max: 0.70
   phi_mode: "revised"
   phi_mask: [1.0, 1.0, 1.0, 1.0]
   inject_weights_to_mixer: True
+  gate_mixer_w_by_lambda: True
   d_opt: 110.0
   sigma_d: 40.0
   d_safe: 180.0

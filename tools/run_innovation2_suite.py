@@ -8,6 +8,7 @@ Presets:
   - pilot_llm    : Live-LLM Pilot B (500k P1) + Pilot C (600k P2)
   - e2_core      : Full 7-method (B1..B5, Ours-a, Ours-b) benchmark (default: 5v5 sparse + P1, 2M steps)
   - e3_ablation  : Full A1..A9 ablation suite on 5v5 sparse + P1 (2M steps)
+  - thesis_main  : Eight Finetuned-QMIX methods and ablations
   - p2_train     : Multi-seed P2-PFSP population training line for E5 cross-play
 
 Features:
@@ -21,6 +22,7 @@ import argparse
 from concurrent.futures import ThreadPoolExecutor, as_completed
 import json
 import os
+import re
 import subprocess
 import sys
 import time
@@ -32,6 +34,13 @@ EPYMARL_ROOT = os.path.dirname(TOOLS_DIR)
 SRC_MAIN = os.path.join(EPYMARL_ROOT, "src", "main.py")
 SACRED_ROOT = os.path.join(EPYMARL_ROOT, "results", "sacred")
 PYTHON_BIN = sys.executable
+VALIDATION_OPPONENTS = "opponent_pool.test_opponent_specs=rule:attack,rule:focus_fire,rule:kiting"
+PER_OPPONENT_LLM_ARGS = [
+    "card.opponent.profile.per_opponent=True",
+    "card.opponent.profile.min_episodes=32",
+    "card.opponent.profile.refresh_episodes=64",
+    "card.opponent.profile.window_episodes=64",
+]
 
 
 def _common_p1_args(switch_interval=256):
@@ -40,6 +49,7 @@ def _common_p1_args(switch_interval=256):
         "opponent_pool.protocol=p1",
         f"opponent_pool.switch_interval={switch_interval}",
         "opponent_pool.test_opponent_spec=rule:attack",
+        VALIDATION_OPPONENTS,
     ]
 
 
@@ -52,6 +62,7 @@ def _common_p2_args(snapshot_interval=200000):
         "opponent_pool.self_snapshot_weight=0.65",
         "opponent_pool.other_policy_weight=0.0",
         "opponent_pool.test_opponent_spec=rule:attack",
+        VALIDATION_OPPONENTS,
     ]
 
 
@@ -65,19 +76,34 @@ def build_preset_jobs(
     seeds=None,
     results_root=None,
     ablation_backbone="Finetuned-LPS-OA-QMIX",
+    fixed_weights="0.25,0.25,0.25,0.25",
 ):
     seeds = seeds or [42]
     results_root = results_root or os.path.join(
         EPYMARL_ROOT, "results_innov2", f"{preset}_{map_name}_{reward_profile}_{protocol}"
     )
     jobs = []
+    switch_interval = 128 if map_name == "2_10_vs_2_10" else 256
+    proto_args = (
+        _common_p1_args(switch_interval=switch_interval)
+        if protocol == "p1"
+        else (_common_p2_args() if protocol == "p2" else [])
+    )
+    if preset in ("thesis_main", "e3_ablation"):
+        weights = [float(value) for value in fixed_weights.split(",")]
+        if len(weights) != 4 or not all(np.isfinite(weights)) or min(weights) < 0 or sum(weights) <= 0:
+            raise ValueError("--fixed-weights requires four finite, nonnegative values with a positive sum")
+        fixed_ablation = [
+            "pbrs.weights_source=fixed",
+            f"pbrs.fixed_weights={json.dumps(weights, separators=(',', ':'))}",
+        ]
+        zero_ablation = [
+            "pbrs.lambda0=0.0",
+            "pbrs.gate_mixer_w_by_lambda=False",
+            "pbrs.inject_weights_to_mixer=True",
+        ]
 
-    if preset == "e2_core":
-        proto_args = (
-            _common_p1_args(switch_interval=256)
-            if protocol == "p1"
-            else (_common_p2_args(snapshot_interval=200000) if protocol == "p2" else [])
-        )
+    if preset in ("e2_core", "thesis_main"):
         prefix = f"e2_{map_name}_{reward_profile}_{protocol}"
         method_specs = [
             (
@@ -114,42 +140,25 @@ def build_preset_jobs(
                     "batch_size_run=4",
                     "use_rnn=True",
                     "epsilon_anneal_time=100000",
-                    "card.opponent.profile.min_episodes=128",
-                    "card.opponent.profile.refresh_episodes=128",
-                    "card.opponent.profile.window_episodes=128",
                 ],
             ),
-            (
-                "B5_Finetuned-LLM-OA-QMIX",
-                "Finetuned-LLM-OA-QMIX",
-                True,
-                [
-                    "card.opponent.profile.min_episodes=128",
-                    "card.opponent.profile.refresh_episodes=128",
-                    "card.opponent.profile.window_episodes=128",
-                ],
-            ),
-            (
-                "Ours_a_lps_oa_qmix",
-                "lps_oa_qmix",
-                True,
-                [
-                    "card.opponent.profile.min_episodes=128",
-                    "card.opponent.profile.refresh_episodes=128",
-                    "card.opponent.profile.window_episodes=128",
-                ],
-            ),
-            (
-                "Ours_b_Finetuned-LPS-OA-QMIX",
-                "Finetuned-LPS-OA-QMIX",
-                True,
-                [
-                    "card.opponent.profile.min_episodes=128",
-                    "card.opponent.profile.refresh_episodes=128",
-                    "card.opponent.profile.window_episodes=128",
-                ],
-            ),
+            ("B5_Finetuned-LLM-OA-QMIX", "Finetuned-LLM-OA-QMIX", True, []),
+            ("Ours_a_lps_oa_qmix", "lps_oa_qmix", True, []),
+            ("Ours_b_Finetuned-LPS-OA-QMIX", "Finetuned-LPS-OA-QMIX", True, []),
         ]
+        if preset == "thesis_main":
+            prefix = f"thesis_main_{map_name}_{reward_profile}_{protocol}"
+            lps = "Finetuned-LPS-OA-QMIX"
+            method_specs = [
+                ("B2_Finetuned-QMIX", "Finetuned-QMIX", False, []),
+                ("B3_Finetuned-OA-QMIX", "Finetuned-OA-QMIX", False, []),
+                ("B5_Finetuned-LLM-OA-QMIX", "Finetuned-LLM-OA-QMIX", True, []),
+                ("A1_uniform", lps, True, ["pbrs.weights_source=uniform"]),
+                ("A2_rule", lps, True, ["pbrs.weights_source=rule"]),
+                ("A_fixed", lps, True, fixed_ablation),
+                ("A_zero_pbrs_mixw", lps, True, zero_ablation),
+                ("Ours_b_Finetuned-LPS-OA-QMIX", lps, True, []),
+            ]
 
         for seed in seeds:
             common = [
@@ -157,7 +166,7 @@ def build_preset_jobs(
                 f"env_args.reward_profile={reward_profile}",
                 f"t_max={t_max}",
                 "test_interval=50000",
-                "test_nepisode=40",
+                "test_nepisode=48",
                 "log_interval=50000",
                 "runner_log_interval=50000",
                 "learner_log_interval=50000",
@@ -180,6 +189,7 @@ def build_preset_jobs(
                         "t_max": t_max,
                         "config": cfg,
                         "extra": common
+                        + (PER_OPPONENT_LLM_ARGS if uses_llm else [])
                         + extra_opts
                         + [
                             f"name={sacred_name}",
@@ -190,7 +200,6 @@ def build_preset_jobs(
 
     elif preset == "e3_ablation":
         # Plan §3.3: A1..A9 ablations on 5v5 sparse + P1 (holding LLM profile fixed across ablations)
-        proto_args = _common_p1_args(switch_interval=256)
         prefix = f"e3_{map_name}_{reward_profile}_{protocol}"
         ablation_specs = [
             ("A1_uniform", True, ["pbrs.weights_source=uniform"]),
@@ -205,6 +214,8 @@ def build_preset_jobs(
             ("A7_drop_phi4", True, ["pbrs.phi_mask=[1.0,1.0,1.0,0.0]"]),
             ("A8_no_mixer_w", True, ["pbrs.inject_weights_to_mixer=False"]),
             ("A9_legacy_phi", True, ["pbrs.phi_mode=legacy"]),
+            ("A_fixed", True, fixed_ablation),
+            ("A_zero_pbrs_mixw", True, zero_ablation),
         ]
         for seed in seeds:
             common = [
@@ -212,15 +223,12 @@ def build_preset_jobs(
                 f"env_args.reward_profile={reward_profile}",
                 f"t_max={t_max}",
                 "test_interval=50000",
-                "test_nepisode=40",
+                "test_nepisode=48",
                 "log_interval=50000",
                 "runner_log_interval=50000",
                 "learner_log_interval=50000",
                 "save_model=True",
                 "save_model_final_only=True",
-                "card.opponent.profile.min_episodes=128",
-                "card.opponent.profile.refresh_episodes=128",
-                "card.opponent.profile.window_episodes=128",
                 f"local_results_path={results_root}",
                 f"seed={seed}",
             ] + proto_args
@@ -237,6 +245,7 @@ def build_preset_jobs(
                         "t_max": t_max,
                         "config": ablation_backbone,
                         "extra": common
+                        + (PER_OPPONENT_LLM_ARGS if uses_llm else [])
                         + extra_opts
                         + [
                             f"name={sacred_name}",
@@ -257,7 +266,7 @@ def build_preset_jobs(
                 "epsilon_anneal_time=100000",
                 f"t_max={t_max}",
                 "test_interval=25000",
-                "test_nepisode=40",
+                "test_nepisode=48",
                 "log_interval=25000",
                 "runner_log_interval=25000",
                 "learner_log_interval=25000",
@@ -265,14 +274,14 @@ def build_preset_jobs(
                 "save_model_final_only=True",
                 f"local_results_path={results_root}",
                 f"seed={seed}",
-            ] + _common_p1_args(switch_interval=128)
+            ] + _common_p1_args(switch_interval=switch_interval)
             for m_id, cfg, llm, ex in (
                 ("B3_oa_qmix", "oa_qmix", False, ["card.opponent.profile.window_episodes=64", "card.opponent.profile.refresh_episodes=16"]),
                 ("A1_uniform_lam2", "lps_oa_qmix", False, ["card.opponent.profile.mode=heuristic", "card.opponent.profile.min_episodes=0", "card.opponent.profile.refresh_episodes=16", "card.opponent.profile.window_episodes=64", "pbrs.weights_source=uniform", "pbrs.lambda0=2.0"]),
                 ("A2_rule_lam2", "lps_oa_qmix", False, ["card.opponent.profile.mode=heuristic", "card.opponent.profile.min_episodes=0", "card.opponent.profile.refresh_episodes=16", "card.opponent.profile.window_episodes=64", "pbrs.weights_source=rule", "pbrs.lambda0=2.0"]),
                 ("Ours_a_llm_lam2", "lps_oa_qmix", True, ["card.opponent.profile.mode=llm", "card.opponent.profile.min_episodes=64", "card.opponent.profile.refresh_episodes=64", "card.opponent.profile.window_episodes=64", "pbrs.weights_source=llm", "pbrs.lambda0=2.0"]),
             ):
-                sname = f"pilotB_{m_id}"
+                sname = f"pilotB_{m_id}_s{seed}"
                 jobs.append(
                     {
                         "label": f"{m_id}_s{seed}",
@@ -283,7 +292,7 @@ def build_preset_jobs(
                         "map_name": map_name,
                         "t_max": t_max,
                         "config": cfg,
-                        "extra": common + ex + [f"name={sname}", f"unique_token={sname}_s{seed}_{map_name}"],
+                        "extra": common + ex + [f"name={sname}", f"unique_token={sname}_{map_name}"],
                     }
                 )
     else:
@@ -401,14 +410,19 @@ def extract_run_metrics(sacred_name, map_name, t_max=2000000):
     map_dir = os.path.join(SACRED_ROOT, sacred_name, map_name)
     if not os.path.isdir(map_dir):
         return None
-    run_ids = sorted([d for d in os.listdir(map_dir) if d.isdigit()], key=int)
-    if not run_ids:
+    run_ids = sorted((d for d in os.listdir(map_dir) if d.isdigit()), key=int, reverse=True)
+    for run_id in run_ids:
+        m_path = os.path.join(map_dir, run_id, "metrics.json")
+        try:
+            with open(m_path, encoding="utf-8") as fh:
+                metrics = json.load(fh)
+        except (FileNotFoundError, json.JSONDecodeError):
+            continue
+        wr = metrics.get("test_battle_won_mean", {})
+        if wr.get("values"):
+            break
+    else:
         return None
-    m_path = os.path.join(map_dir, run_ids[-1], "metrics.json")
-    if not os.path.isfile(m_path):
-        return None
-    metrics = json.load(open(m_path, "r", encoding="utf-8"))
-    wr = metrics.get("test_battle_won_mean", {})
     dr = metrics.get("test_battle_draw_mean", {})
     ret = metrics.get("test_return_mean", {})
     da = metrics.get("test_dead_allies_mean", {})
@@ -419,13 +433,14 @@ def extract_run_metrics(sacred_name, map_name, t_max=2000000):
     if len(vals) == 0:
         return None
     undefeated = vals + dr_vals[: len(vals)]
+    _trapz = getattr(np, "trapezoid", None) or getattr(np, "trapz")
     auc_wr = (
-        float(np.trapezoid(vals, steps) / max(1.0, steps[-1] - steps[0]))
+        float(_trapz(vals, steps) / max(1.0, steps[-1] - steps[0]))
         if len(steps) > 1
         else float(vals[0])
     )
     auc_und = (
-        float(np.trapezoid(undefeated, steps) / max(1.0, steps[-1] - steps[0]))
+        float(_trapz(undefeated, steps) / max(1.0, steps[-1] - steps[0]))
         if len(steps) > 1
         else float(undefeated[0])
     )
@@ -435,7 +450,7 @@ def extract_run_metrics(sacred_name, map_name, t_max=2000000):
     reached_60 = bool(np.any(vals >= 0.60))
     return {
         "sacred_name": sacred_name,
-        "run_id": run_ids[-1],
+        "run_id": run_id,
         "max_step": int(steps[-1]),
         "peak_wr": round(float(vals.max()), 4),
         "smooth5_peak_wr": round(
@@ -500,18 +515,19 @@ def aggregate_by_method(run_rows):
             "final5_dead_allies",
         ):
             vals = np.array([it[k] for it in items], dtype=float)
-            boot = [
-                iqm(vals[rng.integers(0, n, size=n)]) for _ in range(500)
-            ] if n > 1 else [float(vals[0])]
-            agg[k] = {
+            metric = {
                 "mean": round(float(vals.mean()), 4),
                 "iqm": round(iqm(vals), 4),
-                "std": round(float(vals.std(ddof=1)) if n > 1 else 0.0, 4),
-                "ci95": [
-                    round(float(np.percentile(boot, 2.5)), 4),
-                    round(float(np.percentile(boot, 97.5)), 4),
-                ],
+                "std": None,
+                "ci95": None,
             }
+            if n >= 2:
+                boot = [iqm(vals[rng.integers(0, n, size=n)]) for _ in range(500)]
+                metric["std"] = round(float(vals.std(ddof=1)), 4)
+                metric["ci95"] = [
+                    round(float(value), 4) for value in np.percentile(boot, [2.5, 97.5])
+                ]
+            agg[k] = metric
         agg["frac_reached_40pct"] = round(
             float(np.mean([it["reached_40pct"] for it in items])), 4
         )
@@ -522,12 +538,34 @@ def aggregate_by_method(run_rows):
     return summary
 
 
+def discover_summary_jobs(all_jobs):
+    jobs = {(job["method"], job["seed"]): job for job in all_jobs}
+    templates = {
+        job["sacred_name"].rsplit("_s", 1)[0]: job for job in all_jobs
+    }
+    if os.path.isdir(SACRED_ROOT):
+        for entry in os.scandir(SACRED_ROOT):
+            prefix, _, seed_text = entry.name.rpartition("_s")
+            if prefix not in templates or not re.fullmatch(r"-?\d+", seed_text):
+                continue
+            template = templates[prefix]
+            if not os.path.isdir(os.path.join(entry.path, template["map_name"])):
+                continue
+            seed = int(seed_text)
+            label_prefix = template["label"].rsplit("_s", 1)[0]
+            jobs.setdefault(
+                (template["method"], seed),
+                dict(template, seed=seed, sacred_name=entry.name, label=f"{label_prefix}_s{seed}"),
+            )
+    return [jobs[key] for key in sorted(jobs)]
+
+
 def main():
     parser = argparse.ArgumentParser(description="Innovation 2 Experiment Suite Runner")
     parser.add_argument(
         "--preset",
         required=True,
-        choices=["pilot_b", "e2_core", "e3_ablation"],
+        choices=["pilot_b", "e2_core", "e3_ablation", "thesis_main"],
     )
     parser.add_argument("--map", dest="map_name", default="5v5")
     parser.add_argument("--reward-profile", default="sparse")
@@ -538,6 +576,7 @@ def main():
     parser.add_argument("--only-non-llm", action="store_true")
     parser.add_argument("--only-llm", action="store_true")
     parser.add_argument("--ablation-backbone", default="Finetuned-LPS-OA-QMIX")
+    parser.add_argument("--fixed-weights", default="0.25,0.25,0.25,0.25")
     parser.add_argument("--skip-completed", action="store_true")
     parser.add_argument("--no-llm-preflight", action="store_true")
     parser.add_argument("--concurrency", type=int, default=2)
@@ -546,15 +585,19 @@ def main():
     args = parser.parse_args()
 
     seeds = [int(s.strip()) for s in args.seeds.split(",") if s.strip()]
-    all_jobs, results_root = build_preset_jobs(
-        args.preset,
-        map_name=args.map_name,
-        reward_profile=args.reward_profile,
-        protocol=args.protocol,
-        t_max=args.t_max,
-        seeds=seeds,
-        ablation_backbone=args.ablation_backbone,
-    )
+    try:
+        all_jobs, results_root = build_preset_jobs(
+            args.preset,
+            map_name=args.map_name,
+            reward_profile=args.reward_profile,
+            protocol=args.protocol,
+            t_max=args.t_max,
+            seeds=seeds,
+            ablation_backbone=args.ablation_backbone,
+            fixed_weights=args.fixed_weights,
+        )
+    except ValueError as exc:
+        parser.error(str(exc))
 
     jobs = list(all_jobs)
     if args.methods:
@@ -620,9 +663,8 @@ def main():
                         flush=True,
                     )
 
-    # Summarize all completed runs across all_jobs for this preset
     rows = []
-    for j in all_jobs:
+    for j in discover_summary_jobs(all_jobs):
         m = extract_run_metrics(j["sacred_name"], j["map_name"], t_max=j["t_max"])
         if m is not None:
             m["method"] = j["method"]

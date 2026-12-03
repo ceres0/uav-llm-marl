@@ -6,6 +6,7 @@ import numpy as np
 from .maca_codec import SideCodec
 from .maca_policy_opponent import PolicyOpponent, parse_opponent_spec
 from .maca_potential import compute_maca_potential, default_formation_distance
+from .maca_rule_opponents import create_rule_opponent
 from .multiagentenv import MultiAgentEnv
 
 
@@ -311,6 +312,8 @@ class MaCAWrapper(MultiAgentEnv):
         self._side2_raw = None
         self._obs = None
         self._last_opp_targets = []
+        self._last_opp_fire_targets = []
+        self._last_opp_inflight_targets = []
         self._last_step_ally_deaths = 0
         self._last_step_enemy_kills = 0
         self._last_step_isolated_deaths = 0
@@ -336,8 +339,8 @@ class MaCAWrapper(MultiAgentEnv):
             self._opponent_kind = "rule"
             self.opponent_policy = rule_name
             if rule_name not in self._rule_cache:
-                agent = self._RuleOpponentCls(
-                    rule_set=rule_name, seed=self._seed + 10007
+                agent = create_rule_opponent(
+                    self._RuleOpponentCls, rule_set=rule_name, seed=self._seed + 10007
                 )
                 agent.set_map_info(
                     self.size_x,
@@ -501,6 +504,8 @@ class MaCAWrapper(MultiAgentEnv):
         ):
             self._mid_switched = True
             self.set_opponent(self.opponent_mid_switch_spec)
+            if self._opponent_agent is not None:
+                self._opponent_agent.reset()
 
         opp_targets = []
         if self._opponent_kind == "rule":
@@ -560,12 +565,13 @@ class MaCAWrapper(MultiAgentEnv):
         )
         self._refresh_raw_obs()
 
-        if not opp_targets:
-            for st in self._side2_raw["joint_obs_dict"].get("strike_list", []):
-                tid = int(st.get("target_id", 0) or 0)
-                if 1 <= tid <= self.n_agents:
-                    opp_targets.append(tid - 1)
-        self._last_opp_targets = opp_targets
+        self._last_opp_fire_targets = list(opp_targets)
+        self._last_opp_inflight_targets = [
+            target_id - 1
+            for strike in self._side2_raw["joint_obs_dict"].get("strike_list", [])
+            if 1 <= (target_id := int(strike.get("target_id", 0) or 0)) <= self.n_agents
+        ]
+        self._last_opp_targets = list(self._last_opp_fire_targets)
 
         curr_a_alive, _, curr_e_alive = self._snapshot_alive_state()
 
@@ -695,6 +701,8 @@ class MaCAWrapper(MultiAgentEnv):
 
         self._step_cnt = 0
         self._last_opp_targets = []
+        self._last_opp_fire_targets = []
+        self._last_opp_inflight_targets = []
         self._last_step_ally_deaths = 0
         self._last_step_enemy_kills = 0
         self._last_step_isolated_deaths = 0
@@ -787,13 +795,10 @@ class MaCAWrapper(MultiAgentEnv):
         else:
             engage_distance = 0.0
 
-        spread_source = enemy_pos if len(enemy_pos) >= 2 else ally_pos
-        if len(spread_source) >= 2:
+        if len(enemy_pos) >= 2:
             spread_dists = []
-            for i in range(len(spread_source)):
-                x1, y1 = spread_source[i]
-                for j in range(i + 1, len(spread_source)):
-                    x2, y2 = spread_source[j]
+            for i, (x1, y1) in enumerate(enemy_pos):
+                for x2, y2 in enemy_pos[i + 1 :]:
                     spread_dists.append(math.hypot(x1 - x2, y1 - y2) * inv_max_dist)
             formation_spread = sum(spread_dists) / len(spread_dists)
         else:
@@ -809,7 +814,8 @@ class MaCAWrapper(MultiAgentEnv):
             "enemy_health_fraction": float(enemy_alive) / float(max(1, self.n_enemies)),
             "engage_distance": float(min(1.0, max(0.0, engage_distance))),
             "formation_spread": float(min(1.0, max(0.0, formation_spread))),
-            "opponent_targets": list(self._last_opp_targets),
+            "opponent_targets": list(self._last_opp_fire_targets),
+            "opponent_inflight_targets": list(self._last_opp_inflight_targets),
             "phi": [float(v) for v in phi],
             "ally_deaths_step": int(self._last_step_ally_deaths),
             "enemy_kills_step": int(self._last_step_enemy_kills),
@@ -821,8 +827,6 @@ class MaCAWrapper(MultiAgentEnv):
         return {
             "env_name": "maca",
             "map_name": str(self.map_name),
-            "opponent_policy": str(self.opponent_policy),
-            "opponent_spec": str(self.opponent_spec),
             "reward_profile": str(self.reward_profile),
             "episode_limit": int(self.episode_limit),
             "n_agents": int(self.n_agents),

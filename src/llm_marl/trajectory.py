@@ -4,6 +4,10 @@ import os
 from .opponent_features import FEATURE_KEYS, OpponentFeatureExtractor
 
 
+def opponent_bucket_key(opponent_spec):
+    return str(opponent_spec or "").strip() or "__default__"
+
+
 def _to_jsonable(value):
     if isinstance(value, dict):
         return {str(key): _to_jsonable(val) for key, val in value.items()}
@@ -59,6 +63,7 @@ class TrajectoryStore:
         self._active = {}
         self._completed = []
         self._train_summaries = []
+        self._train_summaries_by_opp = {}
         self._test_summaries = []
         self._accumulators = {
             "train": _FeatureAccumulator(),
@@ -168,6 +173,7 @@ class TrajectoryStore:
                 "isolated_deaths": int(env_info.get("isolated_deaths", 0) or 0),
                 "opponent_spec": str(
                     final_context.get("opponent_spec")
+                    or (episode.get("initial_context") or {}).get("opponent_spec")
                     or (episode.get("metadata") or {}).get("opponent_spec")
                     or (episode.get("metadata") or {}).get("opponent_policy")
                     or ""
@@ -185,6 +191,8 @@ class TrajectoryStore:
             self._test_summaries.append(summary)
         else:
             self._train_summaries.append(summary)
+            opp_key = opponent_bucket_key(summary["combat_summary"]["opponent_spec"])
+            self._train_summaries_by_opp.setdefault(opp_key, []).append(summary)
         self._accumulators[bucket].add(opponent_features)
         self._accumulators["all"].add(opponent_features)
 
@@ -205,11 +213,22 @@ class TrajectoryStore:
             self._write_opponent_feature_summary()
         return summary
 
-    def train_episode_count(self):
-        return len(self._train_summaries)
+    def _summaries_for(self, test_mode, opponent_spec):
+        if not opponent_spec:
+            return self._test_summaries if test_mode else self._train_summaries
+        opp_key = opponent_bucket_key(opponent_spec)
+        if not test_mode:
+            return self._train_summaries_by_opp.get(opp_key, [])
+        return [
+            row for row in self._test_summaries
+            if opponent_bucket_key(row["combat_summary"]["opponent_spec"]) == opp_key
+        ]
 
-    def recent_summaries(self, test_mode=False, limit=10):
-        source = self._test_summaries if test_mode else self._train_summaries
+    def train_episode_count(self, opponent_spec=None):
+        return len(self._summaries_for(False, opponent_spec))
+
+    def recent_summaries(self, test_mode=False, limit=10, opponent_spec=None):
+        source = self._summaries_for(test_mode, opponent_spec)
         if limit is None or limit <= 0:
             return list(source)
         return list(source[-int(limit) :])
@@ -227,8 +246,11 @@ class TrajectoryStore:
         self._log_buffer[bucket].clear()
         return payload
 
-    def aggregate_opponent_features(self, test_mode=None, window=0):
+    def aggregate_opponent_features(self, test_mode=None, window=0, opponent_spec=None):
         window = int(window or 0)
+        if opponent_spec:
+            summaries = self._summaries_for(test_mode, opponent_spec)
+            return self._feature_extractor.aggregate(summaries[-window:] if window > 0 else summaries)
         if window > 0:
             if test_mode is None:
                 recent = self._completed[-window:]
@@ -242,8 +264,8 @@ class TrajectoryStore:
         bucket = "test" if test_mode else "train"
         return self._accumulators[bucket].to_summary()
 
-    def aggregate_friendly_casualties(self, test_mode=False, window=0):
-        source = self._test_summaries if test_mode else self._train_summaries
+    def aggregate_friendly_casualties(self, test_mode=False, window=0, opponent_spec=None):
+        source = self._summaries_for(test_mode, opponent_spec)
         window = int(window or 0)
         rows = source[-window:] if (window > 0 and len(source) > window) else list(source)
         if not rows:
@@ -285,9 +307,9 @@ class TrajectoryStore:
             "ep_length_mean": round(ep_len / n, 1),
         }
 
-    def aggregate_feature_shift(self, test_mode=False, window=64):
+    def aggregate_feature_shift(self, test_mode=False, window=64, opponent_spec=None):
         """Compare recent window vs preceding window opponent features to expose non-stationarity."""
-        source = self._test_summaries if test_mode else self._train_summaries
+        source = self._summaries_for(test_mode, opponent_spec)
         win = max(1, int(window or 64))
         if len(source) < win + max(4, win // 4):
             return None

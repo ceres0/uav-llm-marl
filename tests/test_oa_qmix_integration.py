@@ -19,9 +19,11 @@ from llm_marl.llm_client import CardLLMError
 from llm_marl.llm_config import load_llm_config
 from llm_marl.opponent_features import OpponentFeatureExtractor
 from llm_marl.opponent_profile import (
+    BEHAVIOR_VECTOR_KEYS,
     OpponentProfileGenerator,
     OpponentProfileStore,
     normalize_opponent_style,
+    style_label_for,
 )
 from llm_marl.runtime import CardRuntime
 from modules.critics.opponent_aux import OpponentAuxHead, masked_aux_loss
@@ -79,6 +81,12 @@ class OAQMixIntegrationTest(unittest.TestCase):
                 desc = env.get_card_env_descriptor()
                 self.assertEqual(desc["env_name"], "maca")
                 self.assertEqual(desc["n_agents"], n_agents)
+                with patch.object(env, "opponent_spec", "policy:/private/checkpoints/model.th"):
+                    self.assertEqual(env.get_card_env_descriptor(), desc)
+                self.assertEqual(set(desc), {
+                    "env_name", "map_name", "reward_profile", "episode_limit",
+                    "n_agents", "n_enemies", "n_actions",
+                })
 
                 prev_ctx = env.get_card_context()
                 steps = []
@@ -112,6 +120,38 @@ class OAQMixIntegrationTest(unittest.TestCase):
             finally:
                 env.close()
 
+    def test_wrapper_keeps_inflight_targets_separate_and_ignores_friendly_spread(self):
+        env = MaCAWrapper(map_name="3v3", seed=42)
+        try:
+            env.reset()
+            refresh = env._refresh_raw_obs
+            opponent_step = env._step_side2_opponent
+
+            def refresh_with_inflight():
+                refresh()
+                env._side2_raw["joint_obs_dict"]["strike_list"] = [{"target_id": 2}]
+
+            def no_launch():
+                detector_actions, fighter_actions, _ = opponent_step()
+                return detector_actions, fighter_actions, []
+
+            with (
+                patch.object(env, "_refresh_raw_obs", side_effect=refresh_with_inflight),
+                patch.object(env, "_step_side2_opponent", side_effect=no_launch),
+                patch.object(env, "get_potential", return_value=[0.0] * 4),
+            ):
+                env.step([0] * env.n_agents)
+                for unit in env._side2_raw["fighter_obs_list"][1:]:
+                    unit["alive"] = False
+                ctx = env.get_card_context()
+            self.assertEqual(ctx["opponent_targets"], [])
+            self.assertEqual(ctx["opponent_inflight_targets"], [1])
+            self.assertEqual(ctx["formation_spread"], 0.0)
+            env.reset()
+            self.assertEqual(env.get_card_context()["opponent_inflight_targets"], [])
+        finally:
+            env.close()
+
     def test_heuristic_profile_8d_vector(self):
         summary = {
             "episodes": 8,
@@ -122,6 +162,7 @@ class OAQMixIntegrationTest(unittest.TestCase):
                 "engage_distance_proxy": 0.41,
                 "formation_spread_proxy": 0.18,
                 "damage_burst_window_proxy": 1.0,
+                "opponent_fire_rate": 0.2,
             },
             "diagnostics": [],
         }
@@ -130,10 +171,113 @@ class OAQMixIntegrationTest(unittest.TestCase):
         )
         self.assertEqual(profile.opponent_style, "aggressive_focus_fire")
         self.assertEqual(len(profile.behavior_vector), 8)
-        self.assertEqual(profile.behavior_vector[:4], [1.0, 0.0, 0.0, 0.0])
-        self.assertAlmostEqual(profile.behavior_vector[4], 0.72)
-        self.assertAlmostEqual(profile.behavior_vector[7], 0.41)
+        self.assertTrue(all(0.0 <= v <= 1.0 for v in profile.behavior_vector))
+        self.assertEqual(profile.behavior_vector[:7], [0.72, 0.35, 0.25, 0.41, 0.18, 1.0, 0.2])
+        self.assertAlmostEqual(profile.behavior_vector[7], 0.41 * 0.6)
         self.assertEqual(normalize_opponent_style("deathball", [0.4] * 8), "balanced")
+        self.assertNotEqual(style_label_for("balanced"), style_label_for("unknown"))
+        for index, expected in (
+            (0, "aggressive_focus_fire"), (5, "aggressive_focus_fire"),
+            (6, "aggressive_focus_fire"), (2, "scattered_target_switching"),
+            (3, "evasive_kiting"), (7, "evasive_kiting"), (4, "balanced"),
+        ):
+            vector = [0.0] * 8
+            vector[index] = 0.8
+            self.assertEqual(normalize_opponent_style("unrecognized", vector), expected)
+
+    def test_fit_vector_clips_and_rejects_invalid_values(self):
+        gen = OpponentProfileGenerator()
+        self.assertEqual(gen._fit_vector([1.0625, -0.2, "0.5"]), [1.0, 0.0, 0.5] + [0.0] * 5)
+        for value in (float("nan"), float("inf"), float("-inf"), "invalid", None):
+            with self.subTest(value=value), self.assertRaises(ValueError):
+                gen._fit_vector([0.1] * 8 + [value])
+
+    def test_opponent_features_use_friendly_losses_and_only_opponent_actions(self):
+        def context(allies, enemies, **targets):
+            return {
+                "ally_health_total": allies, "enemy_health_total": enemies,
+                "ally_health_fraction": allies / 5, "enemy_health_fraction": enemies / 5,
+                "engage_distance": 1.2, "formation_spread": -0.1, **targets,
+            }
+
+        contexts = [
+            context(5, 5),
+            context(2, 5),
+            context(2, 1),
+            context(2, 1, opponent_targets=[0, 1], opponent_inflight_targets=[0, 0]),
+            context(2, 1, opponent_inflight_targets=[0, 0]),
+            context(2, 1, opponent_targets=[1]),
+        ]
+        steps = [
+            {"prev_context": pre, "curr_context": post, "actions": [idx] * 5}
+            for idx, (pre, post) in enumerate(zip(contexts, contexts[1:]))
+        ]
+        extractor = OpponentFeatureExtractor()
+        feats = extractor.extract_episode({"steps": steps})
+        self.assertEqual(feats["damage_burst_window_proxy"], 3 / 5)
+        self.assertEqual(feats["low_hp_chase_ratio"], 4 / 5)
+        self.assertEqual(feats["opponent_fire_rate"], 2 / 5)
+        self.assertEqual(feats["focus_fire_rate"], 1 / 2)
+        self.assertEqual(feats["target_switch_rate"], 1.0)
+        self.assertEqual(feats["engage_distance_proxy"], 1.0)
+        self.assertEqual(feats["formation_spread_proxy"], 0.0)
+
+        legacy = extractor.extract_episode({"steps": steps[:2]})
+        self.assertEqual(legacy["opponent_fire_rate"], 0.0)
+        self.assertEqual(legacy["target_switch_rate"], 0.0)
+        self.assertEqual(legacy["focus_fire_rate"], 0.0)
+
+    def test_blind_llm_prompt_is_shared_by_both_weight_modes(self):
+        checkpoint = "policy:/private/checkpoints/model.th"
+        metadata = {
+            "map_name": "3v3", "reward_profile": "sparse", "n_enemies": 3,
+            "opponent_policy": "secret_policy", "opponent_spec": checkpoint,
+        }
+        context = {"opponent_spec": checkpoint, "ally_health_total": 3, "opponent_targets": [0]}
+        response = SimpleNamespace(
+            content=json.dumps({
+                "opponent_style": "balanced", "behavior_vector": [0.25] * 8,
+                "counter_strategy": "Maintain spacing", "confidence": 0.8,
+                "profile_version": "magpie-profile-v1", "shaping_weights": [0.25] * 4,
+            }),
+            raw_json={}, token_usage={}, latency_seconds=0.0,
+        )
+        records = []
+        with tempfile.TemporaryDirectory() as tmpdir:
+            with patch("llm_marl.runtime.OpenAICompatibleLLMClient") as client:
+                complete = client.return_value.complete_json
+                complete.return_value = response
+                for want_weights in (False, True):
+                    args = SimpleNamespace(
+                        local_results_path=tmpdir, unique_token=f"blind_{want_weights}",
+                        card={"opponent": {"enabled": True, "profile": {
+                            "enabled": True, "mode": "llm", "min_episodes": 1,
+                            "validate_llm_on_init": False,
+                        }}},
+                        pbrs={"enabled": want_weights, "weights_source": "llm"},
+                    )
+                    rt = CardRuntime(args, None, {"n_agents": 3, "episode_limit": 200})
+                    rt.llm_config = SimpleNamespace(model="mock", provider="mock")
+                    rt.start_episode(0, metadata, context, False)
+                    rt.compute_reward(0, 0, [0] * 3, 0.0, context, context, True, False, {})
+                    rt.finish_episode(0, {})
+                    system, prompt = complete.call_args.args
+                    for identity in ("opponent_policy", "opponent_spec", "policy:", "model.th", "secret_policy"):
+                        self.assertNotIn(identity, system + prompt)
+                    for section in ("one-shot-kill", "Friendly combat summary", ", ".join(BEHAVIOR_VECTOR_KEYS)):
+                        self.assertIn(section, prompt)
+                    self.assertNotIn("Heuristic draft", prompt)
+                    aux = rt.current_opponent_aux_labels(checkpoint)
+                    self.assertEqual(aux["opp_style_label"], (4,))
+                    self.assertEqual(aux["opp_label_mask"][0], 0.0)
+                    with open(os.path.join(rt.output_dir, "llm_profile_calls.jsonl"), encoding="utf-8") as fh:
+                        self.assertEqual(json.loads(fh.readline())["opponent_spec"], checkpoint)
+                    records.append((system, prompt))
+
+        self.assertEqual(records[0][0], records[1][0])
+        self.assertEqual(records[0][1], records[1][1].split("\n\nPBRS potentials", 1)[0])
+        self.assertNotIn("shaping_weights", records[0][1])
+        self.assertIn("Previous shaping_weights", records[1][1])
 
     def test_llm_oa_qmix_startup_validation_and_mocked_api_roundtrip(self):
         with tempfile.TemporaryDirectory() as tmpdir:

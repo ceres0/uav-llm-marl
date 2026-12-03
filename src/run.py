@@ -1,9 +1,11 @@
 # Modified from EPyMARL for OA-QMIX and LLM-OA-QMIX.
 import datetime
+import json
 import os
 from os.path import dirname, abspath
 import pprint
 import shutil
+import tempfile
 import time
 import threading
 from types import SimpleNamespace as SN
@@ -29,6 +31,35 @@ def sanitize_path_fragment(value):
     for char in invalid_chars:
         text = text.replace(char, "_")
     return text
+
+
+def _save_best_checkpoint(learner, run_model_dir, summary):
+    best_dir = os.path.join(run_model_dir, "best")
+    metadata = {
+        "t_env": summary["t_env"],
+        "test_battle_won_mean": summary["battle_won_mean"],
+        "test_battle_draw_mean": summary["battle_draw_mean"],
+        "test_return_mean": summary["return_mean"],
+        "by_opponent": summary["by_opponent"],
+    }
+    os.makedirs(run_model_dir, exist_ok=True)
+    with tempfile.TemporaryDirectory(dir=run_model_dir) as staging_dir:
+        new_dir = os.path.join(staging_dir, "new")
+        backup_dir = os.path.join(staging_dir, "previous")
+        os.mkdir(new_dir)
+        learner.save_models(new_dir)
+        with open(os.path.join(new_dir, "best_meta.json"), "w", encoding="utf-8") as fh:
+            json.dump(metadata, fh, indent=2)
+        has_previous = os.path.isdir(best_dir)
+        if has_previous:
+            os.replace(best_dir, backup_dir)
+        try:
+            os.replace(new_dir, best_dir)
+        except OSError:
+            if has_previous:
+                os.replace(backup_dir, best_dir)
+            raise
+    return best_dir
 
 
 def run(_run, _config, _log):
@@ -164,11 +195,13 @@ def run_sequential(args, logger):
         opponent_pool = None
         if pool_enabled:
             opponent_pool = OpponentPool(pool_cfg, seed=args.seed)
-            if hasattr(runner, "set_opponent_pool"):
-                runner.set_opponent_pool(
-                    opponent_pool,
-                    test_opponent_spec=pool_cfg.get("test_opponent_spec", "rule:attack"),
-                )
+        test_specs = pool_cfg.get("test_opponent_specs")
+        if (pool_enabled or test_specs) and hasattr(runner, "set_opponent_pool"):
+            runner.set_opponent_pool(
+                opponent_pool,
+                test_opponent_spec=pool_cfg.get("test_opponent_spec", "rule:attack"),
+                test_opponent_specs=test_specs,
+            )
 
         # Default/Base scheme
         scheme = {
@@ -188,6 +221,7 @@ def run_sequential(args, logger):
             scheme["reward"] = {"vshape": (args.n_agents,)}
         if pbrs_enabled:
             scheme["phi"] = {"vshape": (4,)}
+            scheme["pbrs_weights"] = {"vshape": (4,), "episode_const": True}
         if opponent_enabled:
             scheme["opp_profile"] = {"vshape": (profile_dim,)}
             if bool(aux_cfg.get("enabled", False)):
@@ -243,6 +277,8 @@ def run_sequential(args, logger):
                     seed=args.seed,
                 )
                 pbrs_provider = standalone_pbrs_manager
+                if card_runtime is None and hasattr(runner, "set_pbrs_weight_provider"):
+                    runner.set_pbrs_weight_provider(pbrs_provider)
             if hasattr(learner, "set_pbrs_weight_provider"):
                 learner.set_pbrs_weight_provider(pbrs_provider)
 
@@ -259,17 +295,24 @@ def run_sequential(args, logger):
                 )
                 return
 
-            for name in os.listdir(args.checkpoint_path):
-                full_name = os.path.join(args.checkpoint_path, name)
-                if os.path.isdir(full_name) and name.isdigit():
-                    timesteps.append(int(name))
-
-            if args.load_step == 0:
-                timestep_to_load = max(timesteps)
+            load_step = str(getattr(args, "load_step", 0)).strip().lower()
+            if load_step == "best":
+                model_path = os.path.join(args.checkpoint_path, "best")
+                meta_path = os.path.join(model_path, "best_meta.json")
+                with open(meta_path, encoding="utf-8") as fh:
+                    timestep_to_load = int(json.load(fh)["t_env"])
             else:
-                timestep_to_load = min(timesteps, key=lambda x: abs(x - args.load_step))
-
-            model_path = os.path.join(args.checkpoint_path, str(timestep_to_load))
+                for name in os.listdir(args.checkpoint_path):
+                    full_name = os.path.join(args.checkpoint_path, name)
+                    if os.path.isdir(full_name) and name.isdigit():
+                        timesteps.append(int(name))
+                if not timesteps:
+                    raise FileNotFoundError(f"No numbered checkpoints in {args.checkpoint_path}")
+                step = int(load_step)
+                timestep_to_load = max(timesteps) if step == 0 else min(
+                    timesteps, key=lambda x: (abs(x - step), x)
+                )
+                model_path = os.path.join(args.checkpoint_path, str(timestep_to_load))
 
             logger.console_logger.info("Loading model from {}".format(model_path))
             learner.load_models(model_path)
@@ -304,10 +347,10 @@ def run_sequential(args, logger):
             logger.console_logger.info("Finished LLM-MARL offline evaluation")
             return
 
+        run_model_dir = os.path.join(args.local_results_path, "models", args.unique_token)
+
         def save_checkpoint(t_env):
-            save_path = os.path.join(
-                args.local_results_path, "models", args.unique_token, str(t_env)
-            )
+            save_path = os.path.join(run_model_dir, str(t_env))
             os.makedirs(save_path, exist_ok=True)
             logger.console_logger.info("Saving models to {}".format(save_path))
             learner.save_models(save_path)
@@ -323,6 +366,16 @@ def run_sequential(args, logger):
                     )
 
         save_model_final_only = bool(getattr(args, "save_model_final_only", False))
+        save_best_model = args.save_model and bool(getattr(args, "save_best_model", True))
+        best_test_wr = -1.0
+        best_test_ret = -float("inf")
+        last_best_check_t = None
+        best_meta_path = os.path.join(run_model_dir, "best", "best_meta.json")
+        if save_best_model and os.path.isfile(best_meta_path):
+            with open(best_meta_path, encoding="utf-8") as fh:
+                best_meta = json.load(fh)
+            best_test_wr = best_meta["test_battle_won_mean"]
+            best_test_ret = best_meta["test_return_mean"]
         last_snapshot_t = 0
         snapshot_interval = int(pool_cfg.get("snapshot_interval", 200000) or 0)
         last_standalone_w_ep = 0
@@ -402,6 +455,19 @@ def run_sequential(args, logger):
                 last_test_T = runner.t_env
                 for _ in range(n_test_runs):
                     runner.run(test_mode=True)
+                summary = getattr(runner, "last_test_summary", None)
+                if (
+                    save_best_model
+                    and summary
+                    and summary["t_env"] == runner.t_env
+                    and summary["t_env"] != last_best_check_t
+                ):
+                    last_best_check_t = summary["t_env"]
+                    result = (summary["battle_won_mean"], summary["return_mean"])
+                    if result > (best_test_wr, best_test_ret):
+                        best_path = _save_best_checkpoint(learner, run_model_dir, summary)
+                        best_test_wr, best_test_ret = result
+                        logger.console_logger.info("Saved best validation model to %s", best_path)
 
             if args.save_model and not save_model_final_only and (
                 runner.t_env - model_save_time >= args.save_model_interval

@@ -1,4 +1,5 @@
 import json
+import math
 import os
 from copy import deepcopy
 
@@ -10,7 +11,9 @@ from .llm_client import CardLLMError, OpenAICompatibleLLMClient, extract_json_pa
 from .llm_config import load_llm_config
 from .llm_module import CardLLMModule
 from .orchestrator import CardOrchestrator
+from .opponent_features import FEATURE_KEYS
 from .opponent_profile import (
+    BEHAVIOR_VECTOR_KEYS,
     OpponentProfileGenerator,
     OpponentProfileStore,
     style_label_for,
@@ -20,10 +23,9 @@ from .shaping_weights import (
     ShapingWeightManager,
     UNIFORM_WEIGHTS,
     compute_pbrs_lambda,
-    validate_and_project_shaping_weights,
 )
 from .tpe import TPEEvaluator
-from .trajectory import TrajectoryStore
+from .trajectory import TrajectoryStore, opponent_bucket_key
 
 
 DEFAULT_CARD_CONFIG = {
@@ -58,6 +60,8 @@ DEFAULT_CARD_CONFIG = {
             "refresh_episodes": 4,
             "min_episodes": 0,
             "window_episodes": 64,
+            "per_opponent": True,
+            "include_heuristic_draft": False,
             "record_calls": True,
             "validate_llm_on_init": True,
         },
@@ -83,6 +87,15 @@ def merge_dict(base, override):
         else:
             result[key] = value
     return result
+
+
+def _prompt_numbers(mapping, keys):
+    mapping = mapping or {}
+    return {
+        key: mapping[key]
+        for key in keys
+        if isinstance(mapping.get(key), (int, float)) and math.isfinite(mapping[key])
+    }
 
 
 class CardRuntime:
@@ -111,12 +124,17 @@ class CardRuntime:
         self.opponent_profile_store = None
         self.opponent_profile_generator = None
         self.opponent_profile = None
+        self.opponent_profiles_by_spec = {}
+        self._last_profile_refresh_ep_by_spec = {}
+        self._per_opponent = bool(self.card_cfg["opponent"]["profile"].get("per_opponent", True))
         self.pbrs_cfg = dict(getattr(args, "pbrs", {}) or {})
         self.pbrs_enabled = bool(self.pbrs_cfg.get("enabled", False))
         self.shaping_weight_manager = None
+        self.shaping_weight_managers_by_spec = {}
         self._current_t_env = 0
         self._env_test_mode = {}
         self._env_init_phi = {}
+        self._env_shaping_weights = {}
         self._latest_tpe = None
         self._latest_env_descriptor = None
         self._latest_initial_context = None
@@ -167,11 +185,7 @@ class CardRuntime:
         if self.reward_spec is not None:
             self.orchestrator = CardOrchestrator(output_root, self.reward_spec)
         if self.pbrs_enabled:
-            self.shaping_weight_manager = ShapingWeightManager(
-                self.pbrs_cfg,
-                output_dir=output_root,
-                seed=int(getattr(args, "seed", 0) or 0),
-            )
+            self.shaping_weight_manager = self._new_shaping_weight_manager()
         self._maybe_init_opponent_profile()
         self._maybe_init_generation()
 
@@ -219,15 +233,46 @@ class CardRuntime:
     def set_t_env(self, t_env):
         self._current_t_env = int(t_env or 0)
 
-    def current_shaping_weights(self):
-        if self.shaping_weight_manager is None:
+    def _new_shaping_weight_manager(self):
+        return ShapingWeightManager(
+            self.pbrs_cfg,
+            output_dir=self.output_dir,
+            seed=int(getattr(self.args, "seed", 0) or 0),
+        )
+
+    def _shaping_manager_for(self, opponent_spec, create=False):
+        key = opponent_bucket_key(opponent_spec)
+        if not self._per_opponent or key == "__default__":
+            return self.shaping_weight_manager
+        manager = self.shaping_weight_managers_by_spec.get(key)
+        if manager is None and create and self.pbrs_enabled:
+            manager = self._new_shaping_weight_manager()
+            self.shaping_weight_managers_by_spec[key] = manager
+        return manager or self.shaping_weight_manager
+
+    def current_shaping_weights(self, opponent_spec=None):
+        manager = self._shaping_manager_for(opponent_spec)
+        if opponent_spec is None and len(self.shaping_weight_managers_by_spec) == 1:
+            # The existing learner's scalar provider can still follow a single matchup.
+            pool = getattr(self.args, "opponent_pool", {}) or {}
+            protocol = str(pool.get("protocol", "p0") or "p0").strip().lower()
+            if not pool.get("enabled") and protocol in ("p0", "single", "fixed", ""):
+                manager = next(iter(self.shaping_weight_managers_by_spec.values()))
+        if manager is None:
             return list(UNIFORM_WEIGHTS)
-        return self.shaping_weight_manager.current_shaping_weights()
+        return manager.current_shaping_weights()
 
     def start_episode(self, env_id, metadata, initial_context, test_mode):
         if not self.enabled:
             return
         self._env_test_mode[env_id] = bool(test_mode)
+        initial_context = initial_context or {}
+        if self.pbrs_enabled and str(self.pbrs_cfg.get("mode", "learner")).lower() == "runner":
+            # Hold the weights fixed across this episode, including its terminal transition.
+            spec = initial_context.get("opponent_spec") or (metadata or {}).get("opponent_spec")
+            self._env_shaping_weights[env_id] = self.current_shaping_weights(
+                opponent_spec=opponent_bucket_key(spec)
+            )
         if isinstance(initial_context, dict) and "phi" in initial_context:
             self._env_init_phi[env_id] = [float(x) for x in initial_context["phi"]]
         else:
@@ -274,20 +319,24 @@ class CardRuntime:
                     decay_frac=self.pbrs_cfg.get("decay_frac", 0.6),
                 )
                 if lam > 0.0:
-                    w = self.current_shaping_weights()
-                    phi_mask = self.pbrs_cfg.get("phi_mask", [1.0, 1.0, 1.0, 1.0])
+                    w = self._env_shaping_weights[env_id]
+                    phi_mask = self.pbrs_cfg.get("phi_mask") or [1.0] * 4
+                    effective = [w[k] * float(phi_mask[k]) for k in range(4)]
+                    total = sum(effective)
+                    if total > 1e-8:
+                        effective = [weight / total for weight in effective]
                     phi_pre = sum(
-                        w[k] * float(phi_mask[k]) * float(pre_context["phi"][k])
+                        effective[k] * float(pre_context["phi"][k])
                         for k in range(4)
                     )
                     phi_post = sum(
-                        w[k] * float(phi_mask[k]) * float(post_context["phi"][k])
+                        effective[k] * float(post_context["phi"][k])
                         for k in range(4)
                     )
                     phi_ref = center_const
                     if center_mode == "initial" and env_id in self._env_init_phi:
                         phi_ref = sum(
-                            w[k] * float(phi_mask[k]) * self._env_init_phi[env_id][k]
+                            effective[k] * self._env_init_phi[env_id][k]
                             for k in range(4)
                         )
                     phi_pre -= phi_ref
@@ -334,8 +383,9 @@ class CardRuntime:
             "prev": pre_context,
             "curr": post_context,
         }
-        if self.opponent_profile is not None:
-            context["opponent_profile"] = self.opponent_profile.to_dict()
+        profile = self._opponent_profile_for((post_context or {}).get("opponent_spec"))
+        if profile is not None:
+            context["opponent_profile"] = profile.to_dict()
         result = self.executor.compute(context, expected_agents=self.env_info["n_agents"])
         reward_value = result["reward"]
 
@@ -360,11 +410,11 @@ class CardRuntime:
             return None
         outcome = self._infer_outcome(env_info)
         summary = self.trajectory_store.finish_episode(env_id, outcome, env_info)
-        if (
-            self._should_refresh_profile()
-            and self.opponent_profile_generator is not None
-        ):
-            self.refresh_opponent_profile()
+        self._env_shaping_weights.pop(env_id, None)
+        if not summary["test_mode"]:
+            opp_spec = (summary.get("combat_summary") or {}).get("opponent_spec") or None
+            if self._should_refresh_profile(opponent_spec=opp_spec):
+                self.refresh_opponent_profile(opponent_spec=opp_spec)
         return summary
 
     def _infer_outcome(self, env_info):
@@ -407,7 +457,7 @@ class CardRuntime:
         if current_t_env <= 0:
             return None
 
-        if self._train_episode_count() <= 0:
+        if self.trajectory_store.train_episode_count() <= 0:
             return None
 
         feedback_points = self._configured_feedback_points()
@@ -469,7 +519,7 @@ class CardRuntime:
         train_summaries = self.trajectory_store.completed_summaries(test_mode=False)
         # Keep TPE pairwise check bounded on very long 2M-step runs
         eval_summaries = train_summaries[-500:] if len(train_summaries) > 500 else train_summaries
-        if self._should_refresh_profile():
+        if not self._per_opponent and self._should_refresh_profile():
             self.refresh_opponent_profile()
         process_feedback = self.feedback_builder.build_process_feedback(train_summaries)
         trajectory_feedback = self.feedback_builder.build_trajectory_feedback(
@@ -565,11 +615,6 @@ class CardRuntime:
                 )
         return tpe_result
 
-    def _train_episode_count(self):
-        if hasattr(self.trajectory_store, "train_episode_count"):
-            return self.trajectory_store.train_episode_count()
-        return len(self.trajectory_store.completed_summaries(test_mode=False))
-
     def _maybe_init_opponent_profile(self):
         opponent_cfg = self.card_cfg.get("opponent", {})
         if not opponent_cfg.get("enabled", False):
@@ -617,100 +662,157 @@ class CardRuntime:
         if mode != "llm" or self._should_refresh_profile():
             self.refresh_opponent_profile()
 
-    def _should_refresh_profile(self):
+    def _should_refresh_profile(self, opponent_spec=None):
         if self.opponent_profile_generator is None:
             return False
-        profile_cfg = self.card_cfg.get("opponent", {}).get("profile", {})
-        train_count = self._train_episode_count()
+        profile_cfg = self.card_cfg["opponent"]["profile"]
+        opp_key = opponent_bucket_key(opponent_spec) if self._per_opponent else None
+        train_count = self.trajectory_store.train_episode_count(opponent_spec=opp_key)
         min_episodes = int(profile_cfg.get("min_episodes", 0) or 0)
         if train_count < min_episodes:
             return False
-        if self.opponent_profile is None:
+        last_refresh = (
+            self._last_profile_refresh_ep_by_spec.get(opp_key, -1)
+            if self._per_opponent
+            else self._last_profile_refresh_episode_count
+        )
+        if last_refresh < 0 or (self._per_opponent and last_refresh == 0 and train_count > 0):
             return True
         interval = max(1, int(profile_cfg.get("refresh_episodes", 1) or 1))
-        return train_count - self._last_profile_refresh_episode_count >= interval
+        return train_count - last_refresh >= interval
 
-    def refresh_opponent_profile(self):
-        profile_cfg = self.card_cfg.get("opponent", {}).get("profile", {})
-        window_episodes = int(profile_cfg.get("window_episodes", 0) or 0)
-        train_count = self._train_episode_count()
-        if hasattr(self.trajectory_store, "recent_summaries"):
-            recent = self.trajectory_store.recent_summaries(test_mode=False, limit=10)
-        else:
-            recent = self.trajectory_store.completed_summaries(test_mode=False)[-10:]
-        if hasattr(self.trajectory_store, "aggregate_opponent_features"):
-            try:
-                feature_summary = self.trajectory_store.aggregate_opponent_features(
-                    test_mode=False, window=window_episodes
-                )
-            except TypeError:
-                feature_summary = self.trajectory_store.aggregate_opponent_features(
-                    test_mode=False
-                )
-        else:
-            feature_summary = {"episodes": 0, "means": {}, "diagnostics": []}
-
-        casualty_summary = None
-        if hasattr(self.trajectory_store, "aggregate_friendly_casualties"):
-            casualty_summary = self.trajectory_store.aggregate_friendly_casualties(
-                test_mode=False, window=window_episodes
-            )
-        feature_shift = None
-        if hasattr(self.trajectory_store, "aggregate_feature_shift"):
-            feature_shift = self.trajectory_store.aggregate_feature_shift(
-                test_mode=False, window=max(16, window_episodes or 64)
-            )
-        latest_opp_spec = ""
-        if recent:
-            latest_opp_spec = str(
-                (recent[-1].get("combat_summary") or {}).get("opponent_spec", "")
-            )
-
+    def refresh_opponent_profile(self, opponent_spec=None):
+        profile_cfg = self.card_cfg["opponent"]["profile"]
+        window = int(profile_cfg.get("window_episodes", 0) or 0)
+        opp_key = opponent_bucket_key(opponent_spec) if self._per_opponent else None
+        train_count = self.trajectory_store.train_episode_count(opponent_spec=opp_key)
+        recent = self.trajectory_store.recent_summaries(limit=10, opponent_spec=opp_key)
+        feature_summary = self.trajectory_store.aggregate_opponent_features(
+            test_mode=False, window=window, opponent_spec=opp_key
+        )
         source_episodes = [row.get("episode_path", "") for row in recent]
-        if self.opponent_profile_generator.mode == "llm":
-            self.opponent_profile = self._build_llm_opponent_profile(
+        latest_spec = str(opponent_spec or "").strip()
+        if not latest_spec and recent:
+            latest_spec = recent[-1]["combat_summary"]["opponent_spec"].strip()
+
+        manager = self._shaping_manager_for(opp_key, create=True)
+        mode = self.opponent_profile_generator.mode
+        if mode == "llm":
+            casualty_summary = self.trajectory_store.aggregate_friendly_casualties(
+                window=window, opponent_spec=opp_key
+            )
+            feature_shift = self.trajectory_store.aggregate_feature_shift(
+                window=max(16, window or 64), opponent_spec=opp_key
+            )
+            profile = self._build_llm_opponent_profile(
                 feature_summary=feature_summary,
                 source_episodes=source_episodes,
-                casualty_summary=casualty_summary,
+                casualty_summary=casualty_summary if casualty_summary["episodes"] else None,
                 feature_shift=feature_shift,
                 train_count=train_count,
-                opponent_spec=latest_opp_spec,
+                opponent_spec=latest_spec,
             )
-            if (
-                self.shaping_weight_manager is not None
-                and self.shaping_weight_manager.source != "llm"
-            ):
-                self.shaping_weight_manager.update(
-                    opponent_profile=self.opponent_profile,
-                    feature_summary=feature_summary,
-                    episode_count=train_count,
-                    t_env=self._current_t_env,
-                    opponent_spec=latest_opp_spec,
-                )
         else:
-            self.opponent_profile = self.opponent_profile_generator.build(
+            profile = self.opponent_profile_generator.build(feature_summary, source_episodes)
+
+        if manager is not None and (mode != "llm" or manager.source != "llm"):
+            manager.update(
+                opponent_profile=profile,
                 feature_summary=feature_summary,
-                source_episodes=source_episodes,
+                episode_count=train_count,
+                t_env=self._current_t_env,
+                opponent_spec=latest_spec,
             )
-            if self.shaping_weight_manager is not None:
-                self.shaping_weight_manager.update(
-                    opponent_profile=self.opponent_profile,
-                    feature_summary=feature_summary,
-                    episode_count=train_count,
-                    t_env=self._current_t_env,
-                    opponent_spec=latest_opp_spec,
-                )
+        if self._per_opponent:
+            # Keep insertion order aligned with refresh order for snapshot fallbacks.
+            self.opponent_profiles_by_spec.pop(opp_key, None)
+            self.opponent_profiles_by_spec[opp_key] = profile
+            self._last_profile_refresh_ep_by_spec[opp_key] = train_count
+        self.opponent_profile = profile
         self._last_profile_refresh_episode_count = train_count
         if self.opponent_profile_store is not None:
-            append_hist = (
-                self.opponent_profile_generator.mode == "llm"
-                or train_count <= 4
-                or train_count % 50 == 0
-            )
-            self.opponent_profile_store.save(
-                self.opponent_profile, append_history=append_hist
-            )
-        return self.opponent_profile
+            append_hist = mode == "llm" or train_count <= 4 or train_count % 50 == 0
+            self.opponent_profile_store.save(profile, append_history=append_hist)
+        return profile
+
+    def _opponent_profile_prompt(self, features, casualties, shift, heuristic, manager):
+        descriptor = {
+            **(getattr(self.args, "env_args", {}) or {}),
+            **self.env_info,
+            **(self._latest_env_descriptor or {}),
+        }
+        env = _prompt_numbers(descriptor, ("n_agents", "n_enemies", "episode_limit"))
+        for key in ("map_name", "reward_profile"):
+            value = descriptor.get(key)
+            if isinstance(value, str) and not any(token in value for token in (":", "/", "\\")):
+                env[key] = value
+
+        features = features or {}
+        feature_brief = _prompt_numbers(features, ("episodes",))
+        feature_brief["means"] = {
+            key: min(1.0, max(0.0, value))
+            for key, value in _prompt_numbers(features.get("means"), FEATURE_KEYS).items()
+        }
+        casualty_brief = _prompt_numbers(casualties, (
+            "episodes", "win_rate", "ally_survival_rate_mean", "enemy_kills_mean",
+            "ally_deaths_mean", "isolated_deaths_mean", "ep_length_mean",
+        ))
+        shift_brief = _prompt_numbers(shift, ("prev_episodes", "curr_episodes", "shift_l1"))
+        if shift:
+            shift_brief["deltas"] = _prompt_numbers(shift.get("deltas"), FEATURE_KEYS)
+
+        def section(label, data):
+            return f"{label}: " + json.dumps(data, separators=(",", ":"), sort_keys=True)
+
+        sections = [
+            section("Env", env),
+            "MaCA mechanics: one-shot-kill, binary alive/dead, no HP bar; X-band radar illuminates "
+            "targets in missile flight. Endgame pressure follows friendly losses. Never mention low-HP units. "
+            "Both engage_distance_proxy and formation_spread_proxy are fractions of the map diagonal: "
+            "distance 0.20–0.28 suggests medium-close combat; distance >= 0.36 "
+            "with spread >= 0.38 and opponent_fire_rate < 0.03 indicates evasive_kiting, even if "
+            "sparse shots yield high target_switch_rate.",
+            section("Opponent features", feature_brief),
+        ]
+        if casualty_brief:
+            sections.append(section("Friendly combat summary", casualty_brief))
+        if shift_brief:
+            sections.append(section("Recent-vs-prev window feature shift", shift_brief))
+        if self.card_cfg["opponent"]["profile"].get("include_heuristic_draft", False):
+            sections.append(section("Heuristic draft", {
+                "opponent_style": heuristic.opponent_style,
+                "behavior_vector": heuristic.behavior_vector,
+                "confidence": heuristic.confidence,
+            }))
+        sections.append(
+            "Return JSON with opponent_style (unknown, aggressive_focus_fire, evasive_kiting, "
+            "scattered_target_switching, or balanced), counter_strategy (short text), confidence "
+            "(number in [0.0, 1.0]), profile_version (magpie-profile-v1), and behavior_vector. "
+            "behavior_vector must contain exactly 8 numbers in [0.0, 1.0] in this order: "
+            f"[{', '.join(BEHAVIOR_VECTOR_KEYS)}]. The first seven follow the corresponding "
+            f"observed features [{', '.join(FEATURE_KEYS)}]. retreat_bias measures standoff or evasion."
+        )
+        if manager is not None:
+            sections.extend([
+                "PBRS potentials in [0.0, 1.0]^4, in order: expected_damage (kill probabilities "
+                "of friendly missiles in flight and enemy aircraft already lost), engagement_range "
+                "(how close friendly fighters are to the optimal medium-range engagement distance "
+                "of about 110 simulator units), threat_evasion (avoidance of enemy missiles in "
+                "flight and close-range threats, including safe rear standoff for early-warning "
+                "aircraft in heterogeneous scenarios), and formation (how close each friendly "
+                "aircraft's nearest-neighbor spacing is to the calibrated formation distance, "
+                "avoiding crowding, collisions, and isolation).",
+                section("Previous shaping_weights", manager.current_shaping_weights()),
+                f"Also return shaping_weights (4 numbers in [{manager.w_min}, {manager.w_max}] "
+                "that sum to 1 in the order above) and weights_rationale (short text).",
+                "For sustained focus fire or sudden losses, raise threat_evasion to 0.40–0.55. "
+                "With distance < 0.30 and heavy losses without extreme focus fire, balance expected_damage "
+                "with threat_evasion (0.25–0.32) and formation (~0.20). With distance >= 0.36 and few losses, "
+                "favor engagement_range (0.40–0.50) and expected_damage (0.35–0.45), keeping threat_evasion "
+                "at 0.05–0.12. Raise formation to 0.20–0.30 for frequent isolated losses. "
+                "Adjust to the evidence and keep the sum at 1.",
+            ])
+        return "\n\n".join(sections)
 
     def _build_llm_opponent_profile(
         self,
@@ -727,10 +829,8 @@ class CardRuntime:
             .get("vector_dim", 8),
             mode="heuristic",
         ).build(feature_summary=feature_summary, source_episodes=source_episodes)
-        want_weights = (
-            self.shaping_weight_manager is not None
-            and self.shaping_weight_manager.source == "llm"
-        )
+        manager = self._shaping_manager_for(opponent_spec, create=True)
+        want_weights = manager is not None and manager.source == "llm"
         system_prompt = ""
         user_prompt = ""
         llm_config = None
@@ -746,150 +846,13 @@ class CardRuntime:
                 llm_config.model = model_override
             client = OpenAICompatibleLLMClient(llm_config)
             system_prompt = (
-                "You summarize opponent strategy for multi-agent reinforcement learning "
-                "in cooperative UAV air combat. "
-                "Return one valid JSON object only. Do not include chain-of-thought."
+                "Summarize observed opponent behavior in the MaCA simulation. "
+                "Return a single valid JSON object."
             )
-            behavior_vector_schema = (
-                "behavior_vector MUST contain exactly 8 numeric values in this order: "
-                "[focus_fire, low_hp_chase, target_switching, kiting_distance, "
-                "ally_damage_share, survival_pressure, grouping, retreat_bias]. "
-                "Do not shorten, omit, group, rename, or reorder these values."
+            user_prompt = self._opponent_profile_prompt(
+                feature_summary, casualty_summary, feature_shift, heuristic_profile,
+                manager if want_weights else None,
             )
-            prompt_sections = []
-            env_desc = getattr(self, "_latest_env_descriptor", None)
-            if want_weights:
-                # M3 upgraded concise MaCA-aware prompt (low token overhead, eliminates low-HP hallucination)
-                if env_desc:
-                    compact_env = {
-                        k: env_desc[k]
-                        for k in ("map_name", "n_agents", "n_enemies", "reward_profile", "episode_limit")
-                        if k in env_desc
-                    }
-                    prompt_sections.append(
-                        "Env: " + json.dumps(compact_env, separators=(",", ":"), sort_keys=True)
-                    )
-                prompt_sections.append(
-                    "MaCA mechanics: one-shot-kill (NO unit HP bar; units are binary alive/dead). "
-                    "Long(120)/short(50) missiles require X-band radar illumination (range 180, 120deg cone) "
-                    "while in flight to increase hit probability; breaking enemy radar lock lowers incoming kill chance. "
-                    "Never mention 'low-HP' allies or enemies in counter_strategy."
-                )
-                prompt_sections.append(
-                    "PBRS tactical potentials phi in [0,1]^4: "
-                    "phi1=expected_damage (in-flight missile kill prob & kills), "
-                    "phi2=engagement_range (fighters near optimal standoff ~110), "
-                    "phi3=threat_evasion (evading enemy in-flight missiles & radar lock), "
-                    "phi4=formation (mutual radar support & spacing)."
-                )
-                prompt_sections.append(
-                    "Opponent features: "
-                    + json.dumps(feature_summary or {}, separators=(",", ":"), sort_keys=True)
-                )
-                if casualty_summary:
-                    prompt_sections.append(
-                        "Friendly combat summary: "
-                        + json.dumps(casualty_summary, separators=(",", ":"), sort_keys=True)
-                    )
-                if feature_shift:
-                    prompt_sections.append(
-                        "Recent-vs-prev window feature shift: "
-                        + json.dumps(feature_shift, separators=(",", ":"), sort_keys=True)
-                    )
-                heuristic_brief = {
-                    "opponent_style": heuristic_profile.opponent_style,
-                    "behavior_vector": [round(float(x), 3) for x in heuristic_profile.behavior_vector],
-                    "confidence": round(float(heuristic_profile.confidence), 3),
-                }
-                prompt_sections.append(
-                    "Heuristic draft: "
-                    + json.dumps(heuristic_brief, separators=(",", ":"), sort_keys=True)
-                )
-                prompt_sections.append(
-                    "Previous shaping_weights: "
-                    + json.dumps(
-                        [round(float(x), 3) for x in self.shaping_weight_manager.current_shaping_weights()],
-                        separators=(",", ":"),
-                    )
-                )
-                schema_obj = {
-                    "opponent_style": "unknown|aggressive_focus_fire|evasive_kiting|scattered_target_switching|balanced",
-                    "behavior_vector": [0.0] * 8,
-                    "counter_strategy": "short MaCA-accurate counter-strategy",
-                    "confidence": 0.5,
-                    "profile_version": "magpie-profile-v2",
-                    "shaping_weights": [0.25, 0.25, 0.25, 0.25],
-                    "weights_rationale": "short 1-sentence justification",
-                }
-                prompt_sections.extend(
-                    [
-                        "Required JSON schema: "
-                        + json.dumps(schema_obj, separators=(",", ":")),
-                        behavior_vector_schema,
-                        (
-                            f"shaping_weights MUST be 4 floats [w1_damage, w2_range, w3_evasion, w4_formation] "
-                            f"summing to 1.0 with each in [{self.shaping_weight_manager.w_min:.2f}, "
-                            f"{self.shaping_weight_manager.w_max:.2f}]. Adapt weights to counter the observed "
-                            "opponent style, recent window shift, and friendly losses."
-                        ),
-                        "Return only the JSON object.",
-                    ]
-                )
-            else:
-                if env_desc:
-                    prompt_sections.extend(
-                        [
-                            "Environment descriptor:",
-                            json.dumps(env_desc, indent=2, sort_keys=True),
-                        ]
-                    )
-                prompt_sections.extend(
-                    [
-                        "Opponent feature summary:",
-                        json.dumps(feature_summary or {}, indent=2, sort_keys=True),
-                        "Heuristic profile draft:",
-                        json.dumps(heuristic_profile.to_dict(), indent=2, sort_keys=True),
-                        "Required JSON schema:",
-                        json.dumps(
-                            {
-                                "opponent_style": "short style label",
-                                "behavior_vector": [
-                                    "focus_fire_score",
-                                    "low_hp_chase_score",
-                                    "target_switching_score",
-                                    "kiting_distance_score",
-                                    "ally_damage_share_score",
-                                    "survival_pressure_score",
-                                    "grouping_score",
-                                    "retreat_bias_score",
-                                ],
-                                "counter_strategy": "short counter-strategy text",
-                                "confidence": 0.5,
-                                "profile_version": "magpie-profile-v1",
-                            },
-                            indent=2,
-                        ),
-                        behavior_vector_schema,
-                        (
-                            "opponent_style MUST be exactly one of: unknown, "
-                            "aggressive_focus_fire, evasive_kiting, "
-                            "scattered_target_switching, balanced. Do not invent "
-                            "new style labels such as passive, coordinated, deathball, "
-                            "or high_target_switching."
-                        ),
-                        (
-                            "Replace every behavior_vector placeholder with a numeric score "
-                            "from 0.0 to 1.0 inferred from the feature summary. Do not copy "
-                            "placeholder strings. Do not use all zeros unless the feature "
-                            "summary contains no behavioral evidence."
-                        ),
-                        "Task:",
-                        "Infer the opponent style and counter-strategy. Return keys: "
-                        "opponent_style, behavior_vector, counter_strategy, confidence, "
-                        "profile_version. Return only the JSON object matching the schema.",
-                    ]
-                )
-            user_prompt = "\n\n".join(prompt_sections)
             result = client.complete_json(system_prompt, user_prompt)
             self._record_llm_usage(
                 "opponent_profile",
@@ -898,17 +861,20 @@ class CardRuntime:
                 latency_seconds=result.latency_seconds,
             )
             parsed_payload = extract_json_payload(result.content)
-            parsed_payload.setdefault("feature_summary", feature_summary or {})
-            parsed_payload.setdefault("source_episodes", source_episodes or [])
+            vector = parsed_payload.get("behavior_vector")
+            if not isinstance(vector, list) or len(vector) != len(BEHAVIOR_VECTOR_KEYS):
+                raise ValueError("LLM behavior_vector must contain exactly 8 numeric values")
             profile = self.opponent_profile_generator._profile_from_payload(
-                parsed_payload, feature_summary, source_episodes
+                {**parsed_payload, "feature_summary": feature_summary, "source_episodes": source_episodes},
+                feature_summary,
+                source_episodes,
             )
             profile.generation_mode = "llm"
             profile.llm_call_count = int(profile.llm_call_count or 0) + 1
             profile.token_estimate = int(result.token_usage.get("total_tokens", 0) or 0)
             # Independent shaping_weights validation/projection/EMA (failure never invalidates profile!)
             if want_weights:
-                _, weight_record = self.shaping_weight_manager.update(
+                _, weight_record = manager.update(
                     llm_raw_weights=parsed_payload.get("shaping_weights"),
                     rationale=parsed_payload.get("weights_rationale", ""),
                     opponent_profile=profile,
@@ -932,11 +898,12 @@ class CardRuntime:
                 provider=getattr(llm_config, "provider", ""),
                 model=getattr(llm_config, "model", ""),
                 shaping_weight_record=weight_record,
+                opponent_spec=opponent_spec,
             )
             return profile
         except (CardLLMError, ValueError, KeyError, FileNotFoundError) as exc:
             if want_weights:
-                _, weight_record = self.shaping_weight_manager.update(
+                _, weight_record = manager.update(
                     llm_raw_weights=None,
                     rationale=f"llm_call_error: {exc}",
                     opponent_profile=heuristic_profile,
@@ -961,6 +928,7 @@ class CardRuntime:
                 model=getattr(llm_config, "model", "") if llm_config else "",
                 error=str(exc),
                 shaping_weight_record=weight_record,
+                opponent_spec=opponent_spec,
             )
             heuristic_profile.generation_mode = "llm_fallback_heuristic"
             heuristic_profile.failure_reason = str(exc)
@@ -991,6 +959,7 @@ class CardRuntime:
         model,
         error="",
         shaping_weight_record=None,
+        opponent_spec="",
     ):
         profile_cfg = self.card_cfg.get("opponent", {}).get("profile", {})
         if not profile_cfg.get("record_calls", True):
@@ -1034,6 +1003,7 @@ class CardRuntime:
             "unique_token": self.args.unique_token,
             "provider": provider,
             "model": model,
+            "opponent_spec": str(opponent_spec or ""),
             "artifacts_dir": artifacts_dir,
             "source_episodes": source_episodes or [],
             "feature_summary": feature_summary or {},
@@ -1049,29 +1019,45 @@ class CardRuntime:
             handle.write(json.dumps(record, ensure_ascii=False, sort_keys=True) + "\n")
         return record
 
-    def current_opponent_profile_vector(self):
+    def _opponent_profile_for(self, opponent_spec):
+        if self._per_opponent and opponent_spec:
+            key = opponent_bucket_key(opponent_spec)
+            profile = self.opponent_profiles_by_spec.get(key)
+            if profile is not None:
+                return profile
+            if key.startswith("policy:"):
+                for spec in reversed(self.opponent_profiles_by_spec):
+                    if spec.startswith("policy:"):
+                        return self.opponent_profiles_by_spec[spec]
+        return self.opponent_profile
+
+    def current_opponent_profile_vector(self, opponent_spec=None):
         vector_dim = (
             self.card_cfg.get("opponent", {})
             .get("profile", {})
             .get("vector_dim", 8)
         )
-        if self.opponent_profile is None:
+        profile = self._opponent_profile_for(opponent_spec)
+        if profile is None:
             return [0.0] * int(vector_dim or 8)
-        return list(self.opponent_profile.behavior_vector)
+        return list(profile.behavior_vector)
 
-    def current_opponent_aux_labels(self):
-        if self.opponent_profile is None:
+    def current_opponent_aux_labels(self, opponent_spec=None):
+        profile = self._opponent_profile_for(opponent_spec)
+        if profile is None:
             return {
                 "opp_style_label": (0,),
                 "enemy_focus_target": (0,),
                 "danger_window": (0.0,),
                 "opp_label_mask": [0.0, 0.0, 0.0],
             }
+        label = style_label_for(profile.opponent_style)
         return {
-            "opp_style_label": (style_label_for(self.opponent_profile.opponent_style),),
+            "opp_style_label": (label,),
             "enemy_focus_target": (0,),
             "danger_window": (0.0,),
-            "opp_label_mask": [1.0, 0.0, 0.0],
+            # The existing learner heads have four logits; balanced has label 4.
+            "opp_label_mask": [float(label < 4), 0.0, 0.0],
         }
 
     def _maybe_init_generation(self):
@@ -1285,6 +1271,8 @@ class CardRuntime:
 
     def _build_env_descriptor_for_generation(self):
         descriptor = dict(self._latest_env_descriptor or {})
+        for key in ("opponent_spec", "opponent_policy"):
+            descriptor.pop(key, None)
         if "episode_limit" not in descriptor:
             descriptor["episode_limit"] = self.env_info.get("episode_limit")
         if "n_agents" not in descriptor:
@@ -1292,7 +1280,10 @@ class CardRuntime:
         if "n_actions" not in descriptor:
             descriptor["n_actions"] = self.env_info.get("n_actions")
         if self._latest_initial_context:
-            descriptor["initial_context"] = dict(self._latest_initial_context)
+            descriptor["initial_context"] = {
+                key: value for key, value in self._latest_initial_context.items()
+                if key not in ("opponent_spec", "opponent_policy")
+            }
         return descriptor
 
     def _collect_feedback_bundle(self):
