@@ -44,22 +44,22 @@ _BOUND_KEYS = {
 class CurriculumConfig:
     enabled: bool = False
     mode: str = "off"
-    warm_start_steps: int = 400000
-    warm_start_winrate: float = 0.40
+    warm_start_steps: int = 50000
+    warm_start_winrate: float = 0.0
     collapse_pause_winrate: float = 0.20
     update_interval_steps: int = 150000
-    anchor_weight: float = 0.35
-    plr_weight: float = 0.35
-    llm_weight: float = 0.30
+    anchor_weight: float = 0.10
+    plr_weight: float = 0.20
+    llm_weight: float = 0.70
     window_episodes: int = 32
     min_eval_episodes: int = 16
     too_hard_winrate: float = 0.15
     mastered_winrate: float = 0.85
     frontier_advance_winrate: float = 0.30
     proposals_per_update: int = 3
-    max_pool_size: int = 24
-    trust_region_size_delta: int = 100
-    trust_region_random_pos_delta: float = 0.20
+    max_pool_size: int = 9
+    trust_region_size_delta: int = 150
+    trust_region_random_pos_delta: float = 0.35
     trust_region_speed_delta: int = 1
     trust_region_missile_delta: int = 1
     trust_region_band_delta: int = 1
@@ -250,6 +250,7 @@ class CurriculumDesigner:
         self._windows = {}
         self._recent_sampled = deque(maxlen=64)
         self._unlocked = False
+        self._ever_reached_competent: bool = False
         self._paused_for_collapse = False
         self._test_source_winrate = None
         self._last_update_t_env = -1
@@ -311,13 +312,16 @@ class CurriculumDesigner:
             self._test_source_winrate = test_source_winrate
         cfg = self.config
         anchor_wr = self.anchor_winrate()
+        source_wr = max(anchor_wr, test_source_winrate or 0.0)
+        resume_wr = max(cfg.warm_start_winrate, cfg.collapse_pause_winrate + 0.15)
+        self._ever_reached_competent = self._ever_reached_competent or source_wr >= resume_wr
         if not self._unlocked and t_env >= cfg.warm_start_steps:
-            self._unlocked = max(anchor_wr, test_source_winrate or 0.0) >= cfg.warm_start_winrate
+            self._unlocked = source_wr >= cfg.warm_start_winrate
         if not self._unlocked or self.mode == "udr":
             return self._unlocked
         if self._paused_for_collapse:
-            self._paused_for_collapse = anchor_wr < cfg.warm_start_winrate
-        elif (max(anchor_wr, test_source_winrate or 0.0) < cfg.collapse_pause_winrate
+            self._paused_for_collapse = anchor_wr < resume_wr
+        elif (self._ever_reached_competent and source_wr < cfg.collapse_pause_winrate
               and sum(len(window.outcomes) for window in self._source_windows()) >= cfg.min_eval_episodes):
             self._paused_for_collapse = True
         return not self._paused_for_collapse
@@ -472,6 +476,12 @@ class CurriculumDesigner:
 
     def _audit(self, t_env):
         cfg = self.config
+        source_observed = bool(self._source_windows()) or self._test_source_winrate is not None
+        source_wr = max(self.anchor_winrate(), self._test_source_winrate or 0.0)
+        resume_wr = max(cfg.warm_start_winrate, cfg.collapse_pause_winrate + 0.15)
+        if source_observed and source_wr >= resume_wr:
+            self._ever_reached_competent = True
+        cold_start = source_observed and (not self._ever_reached_competent or source_wr < cfg.too_hard_winrate)
         reverts = []
         for pool in (self.plr_pool, self.llm_frontier):
             for entry in list(pool.values()):
@@ -488,6 +498,8 @@ class CurriculumDesigner:
                 if entry.status == "too_hard":
                     continue
                 if win_rate < cfg.too_hard_winrate:
+                    if cold_start:
+                        continue
                     pool[entry.entry_id] = replace(entry, status="too_hard")
                     self.reverts_count += 1
                     halfstep, _ = _project(CurriculumEntry(
@@ -513,32 +525,140 @@ class CurriculumDesigner:
         self._add_entries(self.plr_pool, reverts)
         return reverts
 
+    def _prompt_windows(self):
+        source_windows, other_windows = [], []
+        for (scenario, opponent), window in self._windows.items():
+            if scenario == "source":
+                source_windows.append((opponent, window, "source", "anchor"))
+                continue
+
+            if scenario in self.llm_frontier:
+                entry = self.llm_frontier[scenario]
+                role = "llm_frontier"
+                priority = (0, 0, 0)
+            else:
+                entry = self.plr_pool.get(scenario)
+                role = "plr_pool" if entry else "other"
+                episodes = len(window.outcomes)
+                created_t_env = entry.created_t_env if entry else 0
+                if entry and episodes >= self.config.min_eval_episodes:
+                    priority = (1, -created_t_env, window.win_rate)
+                else:
+                    priority = (2, -episodes, -created_t_env)
+            status = entry.status if entry else "unknown"
+            other_windows.append((priority, (opponent, window, role, status)))
+
+        other_windows.sort(key=lambda item: item[0])
+        return source_windows + [row for _, row in other_windows[:12]]
+
     def _prompts(self, styles, proposal_limit):
         def opponent_fields(opponent):
             style = styles.get(opponent, "unknown")
             return {"opponent_slot": self._opponent_slot(opponent),
                     "inferred_style": style if isinstance(style, str) and style in STYLE_CATALOG else "unknown"}
 
+        def round_float(value):
+            return round(value, 4) if isinstance(value, float) else value
+
         system_prompt = (
-            "Design a training curriculum for a multi-agent arena from anonymized performance windows. "
-            "Use the inferred styles and observed outcomes to identify weaknesses and propose settings "
-            "near the current learning frontier. arena_width and arena_height correspond to size_x and size_y. "
-            "long_range_quota corresponds to ally_l_missile and enemy_l_missile. "
-            "short_range_quota corresponds to ally_s_missile and enemy_s_missile. "
+            "Design an adaptive multi-agent training curriculum using anonymized rollout telemetry. "
+            "Propose diverse, progressively harder arenas inside allowed_intervals. Target the Zone of "
+            "Proximal Development (ZPD), with an expected win rate of 0.40 to 0.65, to build generalization "
+            "across arenas.\n"
+            "size_x and size_y are arena width and height. random_pos_prob is the probability of randomized "
+            "spawn positions. ally_l_missile and enemy_l_missile are long-range quotas. ally_s_missile and "
+            "enemy_s_missile are short-range quotas. ally_speed and enemy_speed are movement speeds. "
+            "*_r_band and *_j_band are discrete sensor and jamming tiers.\n"
+            "Anti-crutch rule. When anchor_win_rate >= 0.40 or test_source_win_rate >= 0.40, require "
+            "ally_l_missile <= source_defaults.ally_l_missile, enemy_l_missile >= source_defaults.enemy_l_missile, "
+            "and enemy_speed >= ally_speed. Raising ally_s_missile is allowed with default or reduced "
+            "ally_l_missile to train close-range engagement.\n"
+            "Balanced ZPD Portfolio Rule. To keep training win rate in the ZPD and avoid over-handicapping, "
+            "use asymmetric missile or speed handicaps (ally_l_missile < enemy_l_missile or "
+            "ally_speed < enemy_speed) in at most one proposal per round. Avoid combining both a speed handicap "
+            "and a long-range missile handicap in the same proposal unless prior single-axis adjustments reached "
+            "win_rate >= 0.55. Keep symmetric default combat loadouts in the remaining proposals "
+            "(at least two of three), with ally_l_missile == enemy_l_missile == "
+            "source_defaults.ally_l_missile, ally_speed == enemy_speed == source_defaults.ally_speed, "
+            "default short-range quotas, default bands, and opponent_slot omitted. Across rounds, use "
+            "unexplored_coverage and active_pool_diffs to rotate symmetric proposals across all four arena shapes. "
+            "Choose among large square (size_x == size_y > source_defaults.size_x), compact square "
+            "(size_x == size_y < source_defaults.size_x), wide rectangular (size_x > size_y), and tall rectangular "
+            "(size_y > size_x). Pair these shapes with progressively higher random_pos_prob toward "
+            "allowed_intervals.random_pos_prob[1].\n"
+            "Use the optional single proposal with a combat adjustment or opponent pin to address diagnosed "
+            "weaknesses. Across rounds, rotate across unexplored combat axes in unexplored_coverage. Alternate "
+            "among speed asymmetry (ally_speed < enemy_speed), long-range quota shifts (lower ally_l_missile or "
+            "higher enemy_l_missile), close-range quota shifts (adjusted ally_s_missile, for example when "
+            "mean_ally_s_left_frac > 0.75), or pinning an anonymized opp_i slot only when a single inferred_style "
+            "shows a clear outlier, such as high draw_rate or low win_rate. Omit opponent_slot by default so each "
+            "arena is practiced against all opponents.\n"
+            "Use current_frontier and unexplored_coverage to explore uncovered regions of allowed_intervals. "
+            "Avoid settings that triggered previous_reverts. Vary geometry, spawns, and missile or speed "
+            "loadouts before lowering ally_r_band "
+            "or ally_j_band below source_defaults. Band drops can abruptly push win rates below the ZPD.\n"
+            "When single-axis shifts in windows reach win_rate >= 0.55, combine 2 to 3 stress dimensions, "
+            "such as arena scale and spawn randomization. Reserve combat adjustments for the optional proposal.\n"
+            f"Give 1 to {proposal_limit} materially distinct proposals. Each must differ from source_defaults, "
+            "and the other proposals. Use the preceding frontier and recent replay entries in active_pool_diffs "
+            "to guide diversity.\n"
             'Return only a JSON object with a string "diagnosis" and a list "proposals". '
-            f"Give 1 to {proposal_limit} proposal objects with numeric setting keys from allowed_intervals "
-            "and an optional opponent_slot and rationale. Omitted settings use source defaults."
+            'Each proposal uses numeric values for fields in allowed_intervals, an optional "opponent_slot", and a '
+            'string "rationale". Omitted arena fields use source_defaults. '
+            'Keep "diagnosis" to 2 to 3 sentences and at most 60 words, with no step-by-step deliberation. '
+            'Keep each "rationale" to at most 25 words.'
         )
         intervals = self._bounds if self.mode == "llm_raw" else self._trust_limits()
-        user_prompt = json.dumps({
+        source_defaults = _SOURCE.arena_params()
+        unexplored_coverage = {}
+        for name in _BOUND_KEYS:
+            train_lo, train_hi = self._bounds[name]
+            frontier_lo, frontier_hi = self.frontier_lo[name], self.frontier_hi[name]
+            if frontier_lo > train_lo or frontier_hi < train_hi:
+                unexplored_coverage[name] = {
+                    "frontier": [round_float(frontier_lo), round_float(frontier_hi)],
+                    "train_bounds": [round_float(value) for value in self._bounds[name]],
+                    "allowed_now": [round_float(value) for value in intervals[name]],
+                }
+
+        active_plr = sorted(
+            (entry for entry in self.plr_pool.values() if entry.status != "too_hard"),
+            key=lambda entry: entry.created_t_env, reverse=True,
+        )
+        active_entries = [("llm_frontier", entry) for entry in self.llm_frontier.values()]
+        active_entries.extend(("plr_pool", entry) for entry in active_plr[:6])
+        test_winrate = self._test_source_winrate
+        payload = {
             "opponents": [opponent_fields(opponent) for opponent in self._available_opponents],
             "windows": [
-                {**opponent_fields(opponent), **window.summary()}
-                for (_, opponent), window in self._windows.items()
+                {**opponent_fields(opponent), **window.summary(), "scenario_role": role, "status": status}
+                for opponent, window, role, status in self._prompt_windows()
             ],
-            "previous_reverts": self.reverts_history[-max(1, self.config.max_pool_size):],
+            "source_defaults": source_defaults,
+            "anchor_win_rate": round(self.anchor_winrate(), 4),
+            "test_source_win_rate": round(test_winrate, 4) if test_winrate is not None else None,
+            "train_bounds": {name: list(bounds) for name, bounds in self._bounds.items()},
+            "current_frontier": {"lo": dict(self.frontier_lo), "hi": dict(self.frontier_hi)},
+            "unexplored_coverage": unexplored_coverage,
+            "active_pool_diffs": [
+                {
+                    "entry_id": entry.entry_id,
+                    "pool": pool,
+                    "status": entry.status,
+                    "diff": {name: round_float(value) for name, value in entry.arena_params().items()
+                             if value != source_defaults[name]},
+                    "opponent_slot": self._opponent_slot(entry.opponent_spec) if entry.opponent_spec else "",
+                }
+                for pool, entry in active_entries
+            ],
+            "previous_reverts": self.reverts_history[-6:],
             "allowed_intervals": intervals,
-        }, sort_keys=True, allow_nan=False)
+        }
+        windows = payload["windows"]
+        user_prompt = json.dumps(payload, sort_keys=True, allow_nan=False, separators=(",", ":"))
+        while len(user_prompt) >= 12000 and windows and windows[-1]["scenario_role"] != "source":
+            windows.pop()
+            user_prompt = json.dumps(payload, sort_keys=True, allow_nan=False, separators=(",", ":"))
         return system_prompt, user_prompt
 
     def _parse_proposals(self, payload, t_env, proposal_limit):
@@ -547,6 +667,12 @@ class CurriculumDesigner:
         proposals = payload.get("proposals")
         if not isinstance(proposals, list):
             raise CardLLMError("Curriculum response requires a proposals list")
+
+        def signature(entry):
+            return (tuple(sorted(entry.arena_params().items())), entry.opponent_spec)
+
+        source_signature = signature(_SOURCE)
+        seen = set()
         entries, clips = [], {}
         limits = self._bounds if self.mode == "llm_raw" else self._trust_limits()
         for proposal in proposals[:proposal_limit]:
@@ -568,10 +694,14 @@ class CurriculumDesigner:
                                     rationale=rationale if isinstance(rationale, str) else "")
             entry, clipped = _project(entry, limits)
             validate_physical(entry.to_scenario_spec(self.rng, opponent, **self._fighter_counts))
+            projected_signature = signature(entry)
+            if projected_signature == source_signature or projected_signature in seen:
+                continue
+            seen.add(projected_signature)
             entries.append(entry)
             clips[entry.entry_id] = clipped
         if not entries:
-            raise CardLLMError("Curriculum response contained no valid proposals")
+            raise CardLLMError("Curriculum response contained no valid non-source proposals")
         return entries, clips
 
     def _append_jsonl(self, name, record):
@@ -653,8 +783,6 @@ class CurriculumDesigner:
                 if prev:
                     self._add_entries(self.plr_pool, prev)
                 self._add_entries(self.llm_frontier, proposals)
-                if not self.plr_pool:
-                    self._add_entries(self.plr_pool, self._random_proposals(t_env, self.config.proposals_per_update))
         summary = {
             "t_env": t_env, "mode": self.mode, "anchor_winrate": self.anchor_winrate(),
             "test_source_winrate": test_source_winrate,

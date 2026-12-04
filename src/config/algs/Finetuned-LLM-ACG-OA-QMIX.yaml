@@ -76,9 +76,12 @@ env_args:
 curriculum:
   enabled: True
   mode: "llm_acg"
-  warm_start_steps: 400000
-  warm_start_winrate: 0.40
+  warm_start_steps: 50000
+  warm_start_winrate: 0.0
   update_interval_steps: 150000
-  anchor_weight: 0.35
-  plr_weight: 0.35
-  llm_weight: 0.30
+  anchor_weight: 0.10
+  plr_weight: 0.20
+  llm_weight: 0.70
+  max_pool_size: 9
+  trust_region_size_delta: 150
+  trust_region_random_pos_delta: 0.35
