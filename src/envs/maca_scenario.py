@@ -75,6 +75,7 @@ TRAIN_BOUNDS = {
 }
 TRAIN_ALLOWED_OPPONENT_PREFIXES = ("policy:",)
 OOD_GROUPS = ("OOD1", "OOD2", "OOD3", "OOD4", "OOD5", "OOD6")
+HOLDOUT_GROUPS = ("H1", "H2", "H3", "H4", "H5", "H6")
 
 _SIZE_FIELDS = ("size_x", "size_y")
 _COUNT_FIELDS = ("n_side1_fighters", "n_side2_fighters")
@@ -213,6 +214,15 @@ def default_scenario_cache_dir() -> str:
     )
 
 
+def _benchmark_arenas(arenas) -> list[ScenarioSpec]:
+    return [
+        ScenarioSpec(f"{group}_{name}__{rule}", benchmark_group=group,
+                     opponent_spec=f"rule:{rule}", **parameters)
+        for group, name, parameters in arenas
+        for rule in _SEEN_RULES
+    ]
+
+
 def build_ood_benchmark_scenarios(mid_switch_step: int = 60) -> list[ScenarioSpec]:
     arenas = (
         ("ID0", "id_source_800", {}),
@@ -224,12 +234,7 @@ def build_ood_benchmark_scenarios(mid_switch_step: int = 60) -> list[ScenarioSpe
             "enemy_l_missile": 3, "enemy_s_missile": 3, "enemy_speed": 4,
         }),
     )
-    scenarios = [
-        ScenarioSpec(f"{group}_{name}__{rule}", benchmark_group=group,
-                     opponent_spec=f"rule:{rule}", **parameters)
-        for group, name, parameters in arenas
-        for rule in _SEEN_RULES
-    ]
+    scenarios = _benchmark_arenas(arenas)
     scenarios.extend((
         ScenarioSpec("OOD5_ood_unseen_switch__random_attack",
                      benchmark_group="OOD5", opponent_spec="rule:random_attack"),
@@ -243,6 +248,39 @@ def build_ood_benchmark_scenarios(mid_switch_step: int = 60) -> list[ScenarioSpe
             benchmark_group="OOD6", size_x=1000, size_y=1000, random_pos=True,
             enemy_speed=4, enemy_l_missile=3, enemy_s_missile=3,
             opponent_spec="rule:random_attack",
+        ),
+    ))
+    return scenarios
+
+
+def build_holdout_benchmark_scenarios(mid_switch_step: int = 60) -> list[ScenarioSpec]:
+    arenas = (
+        ("ID0", "id_source_800", {}),
+        ("H1", "holdout_tall_600x1200", {"size_x": 600, "size_y": 1200}),
+        ("H2", "holdout_compact_550", {"size_x": 550, "size_y": 550}),
+        ("H3", "holdout_band_drop", {"ally_r_band": 1, "ally_j_band": 1}),
+        ("H4", "holdout_zero_long_close", {
+            "ally_l_missile": 0, "ally_s_missile": 8, "ally_speed": 2, "enemy_speed": 3,
+        }),
+    )
+    scenarios = _benchmark_arenas(arenas)
+    scenarios.extend((
+        ScenarioSpec("H5_holdout_unseen_opp__explore", benchmark_group="H5", opponent_spec="rule:explore"),
+        ScenarioSpec(
+            "H5_holdout_reverse_switch__focus_to_kiting", benchmark_group="H5",
+            opponent_spec="rule:focus_fire", opponent_mid_switch_step=mid_switch_step,
+            opponent_mid_switch_spec="rule:kiting",
+        ),
+        ScenarioSpec(
+            "H5_holdout_late_switch__attack_to_random_attack", benchmark_group="H5",
+            opponent_spec="rule:attack", opponent_mid_switch_step=mid_switch_step + 20,
+            opponent_mid_switch_spec="rule:random_attack",
+        ),
+        ScenarioSpec(
+            "H6_holdout_compound_tall__focus_to_random_attack", benchmark_group="H6",
+            size_x=600, size_y=1200, random_pos=True, enemy_speed=4,
+            opponent_spec="rule:focus_fire", opponent_mid_switch_step=mid_switch_step,
+            opponent_mid_switch_spec="rule:random_attack",
         ),
     ))
     return scenarios

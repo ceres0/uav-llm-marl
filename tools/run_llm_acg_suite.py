@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Run and summarize the six LLM-ACG MaCA training methods."""
+"""Run and summarize LLM-ACG MaCA training methods and opt-in ablations."""
 
 import argparse
 from concurrent.futures import ThreadPoolExecutor, as_completed
@@ -27,15 +27,27 @@ _METHODS = (
     ("Abl_LLM_Raw", _ACG_CONFIG, "llm_raw", True, True),
     ("B2_LLM_ACG", "Finetuned-QMIX", "llm_acg", False, True),
 )
+_SUPPLEMENTARY_METHODS = (
+    ("Abl_OpenLoop_Replay", _ACG_CONFIG, "open_loop_replay", True, False),
+    ("Abl_Rule_Scheduler", _ACG_CONFIG, "rule_scheduler", True, False),
+    ("B5_UDR_fair", _ACG_CONFIG, "udr", True, False),
+    ("B5_PLR_fair", _ACG_CONFIG, "plr_only", True, False),
+)
+_DEFAULT_REPLAY_SCHEDULE = (
+    "results_llm_acg/llm_acg_5v5_sparse_p1/card/"
+    "llm_acg_5v5_sparse_p1_Ours_LLM_ACG_s42/curriculum_history.jsonl"
+)
 
 
 def build_suite_jobs(*, methods=None, map_name="5v5", reward_profile="sparse", protocol="p1",
-                     t_max=2000000, time_limit=300, seeds=None, results_root=None):
+                     t_max=2000000, time_limit=300, seeds=None, results_root=None,
+                     replay_schedule=None):
     """Build jobs in benchmark method order for each seed."""
     if isinstance(methods, str):
         methods = [name.strip() for name in methods.split(",") if name.strip()]
-    method_ids = {method for method, *_ in _METHODS}
-    selected = set(methods or method_ids)
+    all_methods = (*_METHODS, *_SUPPLEMENTARY_METHODS)
+    method_ids = {method for method, *_ in all_methods}
+    selected = set(methods or ()) or {method for method, *_ in _METHODS}
     if selected - method_ids:
         raise ValueError(f"Unknown method IDs: {', '.join(sorted(selected - method_ids))}")
     if protocol not in ("p1", "p2"):
@@ -62,9 +74,16 @@ def build_suite_jobs(*, methods=None, map_name="5v5", reward_profile="sparse", p
         f"local_results_path={root}",
         *protocol_args,
     ]
+    method_args = {
+        "Abl_OpenLoop_Replay": (
+            f"curriculum.replay_schedule_path={replay_schedule or _DEFAULT_REPLAY_SCHEDULE}",
+        ),
+        "B5_UDR_fair": ("curriculum.lock_default_bands=True", "curriculum.udr_use_anchor=True"),
+        "B5_PLR_fair": ("curriculum.lock_default_bands=True",),
+    }
     jobs = []
     for seed in seeds or [42]:
-        for method, cfg, mode, profile_llm, curr_llm in _METHODS:
+        for method, cfg, mode, profile_llm, curr_llm in all_methods:
             if method not in selected:
                 continue
             label = f"{prefix}_{method}_s{seed}"
@@ -77,6 +96,7 @@ def build_suite_jobs(*, methods=None, map_name="5v5", reward_profile="sparse", p
                     *(reference_suite.PER_OPPONENT_LLM_ARGS if profile_llm else ()),
                     f"curriculum.enabled={mode != 'off'}",
                     f"curriculum.mode={mode}",
+                    *method_args.get(method, ()),
                     f"seed={seed}", f"name={label}", f"unique_token={label}",
                 ],
             })
@@ -205,6 +225,7 @@ def _write_summary(jobs, results_root, executed):
 def main(argv=None):
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--methods", default="", help="Comma-separated method IDs")
+    parser.add_argument("--replay-schedule", help="Curriculum history JSONL for Abl_OpenLoop_Replay")
     parser.add_argument("--map", dest="map_name", default="5v5")
     parser.add_argument("--reward-profile", default="sparse")
     parser.add_argument("--protocol", choices=("p1", "p2"), default="p1")
@@ -225,7 +246,7 @@ def main(argv=None):
         jobs, results_root = build_suite_jobs(
             methods=args.methods, map_name=args.map_name, reward_profile=args.reward_profile,
             protocol=args.protocol, t_max=args.t_max, time_limit=args.time_limit,
-            seeds=seeds, results_root=args.results_root,
+            seeds=seeds, results_root=args.results_root, replay_schedule=args.replay_schedule,
         )
     except ValueError as exc:
         parser.error(str(exc))

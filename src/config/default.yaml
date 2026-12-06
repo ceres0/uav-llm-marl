@@ -194,3 +194,6 @@ curriculum:
   llm_model: ""
   validate_llm_on_init: True
   record_calls: True
+  lock_default_bands: False
+  udr_use_anchor: False
+  replay_schedule_path: ""

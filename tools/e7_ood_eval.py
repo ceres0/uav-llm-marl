@@ -15,11 +15,20 @@ else:
     import crossplay
     from e6_generalization_eval import RedController, split_specs, write_json
 
-from envs.maca_scenario import OOD_GROUPS, build_ood_benchmark_scenarios
+from envs.maca_scenario import (
+    HOLDOUT_GROUPS,
+    OOD_GROUPS,
+    build_holdout_benchmark_scenarios,
+    build_ood_benchmark_scenarios,
+)
 from envs.maca_wrapper import MaCAWrapper
 
 
 BENCHMARK_GROUPS = ("ID0", *OOD_GROUPS)
+_SUITES = {
+    "e7": (build_ood_benchmark_scenarios, BENCHMARK_GROUPS),
+    "holdout": (build_holdout_benchmark_scenarios, ("ID0", *HOLDOUT_GROUPS)),
+}
 RATE_METRICS = ("win_rate", "score_rate")
 
 
@@ -85,9 +94,9 @@ def _eval_task(task):
     }
 
 
-def _summarize(competitor_rows, *, include_std):
+def _summarize(competitor_rows, *, include_std, benchmark_groups=BENCHMARK_GROUPS):
     benchmark = {}
-    for bg in BENCHMARK_GROUPS:
+    for bg in benchmark_groups:
         rows_by_competitor = [rows[bg] for rows in competitor_rows if bg in rows]
         if not rows_by_competitor:
             continue
@@ -99,7 +108,7 @@ def _summarize(competitor_rows, *, include_std):
                 stats[f"{metric}_std"] = float(np.std(means))
         benchmark[bg] = stats
 
-    ood_stats = {bg: benchmark[bg] for bg in OOD_GROUPS if bg in benchmark}
+    ood_stats = {bg: benchmark[bg] for bg in benchmark_groups if bg != "ID0" and bg in benchmark}
     ood_mean = {
         f"{metric}_mean": (
             float(np.mean([stats[f"{metric}_mean"] for stats in ood_stats.values()]))
@@ -129,7 +138,10 @@ def _summarize(competitor_rows, *, include_std):
 
 
 def run_evaluation(competitors, *, episodes=24, epsilon=0.0, seed=42, workers=2,
-                   time_limit=300, mid_switch_step=60, scenario_filter=()) -> dict:
+                   time_limit=300, mid_switch_step=60, scenario_filter=(), suite: str = "e7") -> dict:
+    if suite not in _SUITES:
+        raise ValueError(f"Unknown benchmark suite {suite!r}")
+    build_scenarios, benchmark_groups = _SUITES[suite]
     if episodes < 1 or workers < 1 or time_limit < 1 or mid_switch_step < 1 or not 0 <= epsilon <= 1:
         raise ValueError(
             "Require positive episodes/workers/time-limit/mid-switch-step and epsilon in [0, 1]"
@@ -144,7 +156,7 @@ def run_evaluation(competitors, *, episodes=24, epsilon=0.0, seed=42, workers=2,
         raise ValueError("Manifest competitor names must be unique")
     competitors = crossplay._normalize_competitors(competitors, epsilon)
 
-    scenarios = build_ood_benchmark_scenarios(mid_switch_step)
+    scenarios = build_scenarios(mid_switch_step)
     if scenario_filter:
         selected = set(scenario_filter)
         scenarios = [
@@ -170,6 +182,7 @@ def run_evaluation(competitors, *, episodes=24, epsilon=0.0, seed=42, workers=2,
         rows = group.setdefault(row["competitor"], {})
         rows.setdefault(row["benchmark_group"], []).append(row)
     return {
+        "suite": suite,
         "time_limit": time_limit,
         "episodes": episodes,
         "epsilon": epsilon,
@@ -178,10 +191,11 @@ def run_evaluation(competitors, *, episodes=24, epsilon=0.0, seed=42, workers=2,
         "scenarios": [scenario.to_dict() for scenario in scenarios],
         "results": results,
         "by_group": {
-            group: _summarize(rows.values(), include_std=True) for group, rows in groups.items()
+            group: _summarize(rows.values(), include_std=True, benchmark_groups=benchmark_groups)
+            for group, rows in groups.items()
         },
         "by_competitor": {
-            name: _summarize([rows], include_std=False)
+            name: _summarize([rows], include_std=False, benchmark_groups=benchmark_groups)
             for group in groups.values() for name, rows in group.items()
         },
     }
@@ -190,6 +204,7 @@ def run_evaluation(competitors, *, episodes=24, epsilon=0.0, seed=42, workers=2,
 def main(argv=None):
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--manifest", required=True, type=Path)
+    parser.add_argument("--suite", choices=tuple(_SUITES), default="e7")
     parser.add_argument("--episodes", type=int, default=24)
     parser.add_argument("--epsilon", type=float, default=0.0)
     parser.add_argument("--seed", type=int, default=42)
@@ -197,21 +212,23 @@ def main(argv=None):
     parser.add_argument("--time-limit", type=int, default=300)
     parser.add_argument("--mid-switch-step", type=int, default=60)
     parser.add_argument("--scenarios", default="")
-    parser.add_argument("--out-json", type=Path, default=Path("results_llm_acg/e7_ood.json"))
+    parser.add_argument("--out-json", type=Path)
     args = parser.parse_args(argv)
     competitors = json.loads(args.manifest.read_text(encoding="utf-8"))
     report = run_evaluation(
         competitors, episodes=args.episodes, epsilon=args.epsilon, seed=args.seed,
         workers=args.workers, time_limit=args.time_limit, mid_switch_step=args.mid_switch_step,
-        scenario_filter=split_specs(args.scenarios),
+        scenario_filter=split_specs(args.scenarios), suite=args.suite,
     )
-    write_json(Path(crossplay.EPYMARL_ROOT) / args.out_json, report)
+    out_json = args.out_json or Path(f"results_llm_acg/{args.suite}_ood.json")
+    write_json(Path(crossplay.EPYMARL_ROOT) / out_json, report)
 
-    columns = (*BENCHMARK_GROUPS, "OOD_mean", "drop")
+    _, benchmark_groups = _SUITES[args.suite]
+    columns = (*benchmark_groups, "OOD_mean", "drop")
     print(f"{'Group':24} " + " ".join(f"{column:>8}" for column in columns))
     for group, summary in report["by_group"].items():
         values = [
-            summary["benchmark"].get(bg, {}).get("win_rate_mean") for bg in BENCHMARK_GROUPS
+            summary["benchmark"].get(bg, {}).get("win_rate_mean") for bg in benchmark_groups
         ]
         values.extend((summary["OOD_mean"]["win_rate_mean"], summary["ood_drop"]["win_rate"]))
         formatted = ["-" if value is None else f"{value:.3f}" for value in values]

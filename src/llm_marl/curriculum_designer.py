@@ -22,7 +22,9 @@ from .llm_client import CardLLMError, OpenAICompatibleLLMClient, extract_json_pa
 from .llm_config import load_llm_config
 from .opponent_profile import STYLE_CATALOG
 
-VALID_CURRICULUM_MODES = ("off", "udr", "plr_only", "llm_acg", "llm_raw")
+VALID_CURRICULUM_MODES = (
+    "off", "udr", "plr_only", "llm_acg", "llm_raw", "open_loop_replay", "rule_scheduler",
+)
 _LLM_MODES = ("llm_acg", "llm_raw")
 _TRAIN_RULES = tuple(f"rule:{rule}" for rule in TRAIN_BOUNDS["rules"])
 _BOUND_KEYS = {
@@ -67,6 +69,9 @@ class CurriculumConfig:
     llm_model: str = ""
     validate_llm_on_init: bool = True
     record_calls: bool = True
+    lock_default_bands: bool = False
+    udr_use_anchor: bool = False
+    replay_schedule_path: str = ""
 
     @classmethod
     def from_dict(cls, cfg: dict | None, *, fallback_llm_env_file: str = "",
@@ -78,6 +83,7 @@ class CurriculumConfig:
             cfg.get("llm_env_file") or fallback_llm_env_file or cls.llm_env_file
         ).strip()
         values["llm_model"] = str(cfg.get("llm_model") or fallback_llm_model).strip()
+        values["replay_schedule_path"] = str(cfg.get("replay_schedule_path") or "").strip()
         return cls(**values)
 
     def _max_delta(self) -> dict:
@@ -143,6 +149,43 @@ def _allowed_opponent(spec: str) -> bool:
         or any(spec.startswith(prefix) and spec[len(prefix):].strip()
                for prefix in TRAIN_ALLOWED_OPPONENT_PREFIXES)
     )
+
+
+def _valid_proposal_values(proposal: dict) -> bool:
+    return all(
+        type(value) is int or (type(value) is float and math.isfinite(value))
+        for name, value in proposal.items() if name in _BOUND_KEYS
+    )
+
+
+def _load_replay_rounds(schedule_path: str) -> list[list[dict]]:
+    if not schedule_path:
+        raise ValueError("open_loop_replay requires curriculum.replay_schedule_path")
+    path = Path(schedule_path)
+    if not path.is_absolute() and not path.exists():
+        path = Path(__file__).resolve().parents[2] / path
+
+    rounds = []
+    try:
+        with path.open(encoding="utf-8") as schedule:
+            for line in schedule:
+                try:
+                    record = json.loads(line)
+                except json.JSONDecodeError:
+                    continue
+                if not isinstance(record, dict):
+                    continue
+                proposals = record.get("proposals")
+                if isinstance(proposals, list) and proposals and all(
+                    isinstance(proposal, dict) and _valid_proposal_values(proposal)
+                    for proposal in proposals
+                ):
+                    rounds.append(proposals)
+    except (OSError, UnicodeError) as exc:
+        raise ValueError(f"Cannot read replay schedule {path}: {exc}") from exc
+    if not rounds:
+        raise ValueError(f"Replay schedule {path} contains no valid proposal rounds")
+    return rounds
 
 
 def zpd_regret_score(win_rate: float | None, *, status: str = "active", floor: float = 0.05) -> float:
@@ -242,6 +285,10 @@ class CurriculumDesigner:
             for name in band_dims:
                 low, high = self._bounds[name]
                 self._bounds[name] = (low, min(high, band_cap))
+        if self.config.lock_default_bands:
+            for name in ("ally_r_band", "enemy_r_band", "ally_j_band", "enemy_j_band"):
+                default = _clip(getattr(_SOURCE, name), *self._bounds[name])
+                self._bounds[name] = (default, default)
         self._available_opponents = tuple(filter(_allowed_opponent, default_opponents or _TRAIN_RULES)) or _TRAIN_RULES
         self._opp_to_anon = {}
         self._anon_to_opp = {}
@@ -259,6 +306,11 @@ class CurriculumDesigner:
         self.plr_pool = {}
         self.llm_frontier = {}
         self._entry_serial = count(1)
+        if self.mode == "open_loop_replay":
+            self._replay_rounds = _load_replay_rounds(self.config.replay_schedule_path)
+            self._replay_round_idx = 0
+        if self.mode == "rule_scheduler":
+            self._rule_round_idx = 0
         self.reverts_count = 0
         self.reverts_history = []
         self.llm_calls = 0
@@ -347,6 +399,57 @@ class CurriculumDesigner:
             for _ in range(number)
         ]
 
+    def _project_proposal(self, entry, limits):
+        entry, clips = _project(entry, limits)
+        validate_physical(entry.to_scenario_spec(self.rng, entry.opponent_spec, **self._fighter_counts))
+        return entry, clips
+
+    def _replay_proposals(self, t_env, proposal_limit):
+        raw_round = self._replay_rounds[min(self._replay_round_idx, len(self._replay_rounds) - 1)]
+        self._replay_round_idx += 1
+        entries, clips = [], {}
+        for proposal in raw_round[:proposal_limit]:
+            params = {name: proposal[name] for name in _BOUND_KEYS if name in proposal}
+            opponent = proposal.get("opponent_spec", "")
+            rationale = proposal.get("rationale", "")
+            entry = CurriculumEntry(
+                f"replay_{next(self._entry_serial)}", **params,
+                opponent_spec=opponent if opponent in self._available_opponents else "",
+                source="replay", created_t_env=t_env,
+                rationale=rationale if isinstance(rationale, str) else "",
+            )
+            entry, clipped = self._project_proposal(entry, self._bounds)
+            entries.append(entry)
+            clips[entry.entry_id] = clipped
+        return entries, clips
+
+    def _rule_proposals(self, t_env, proposal_limit):
+        k = self._rule_round_idx
+        limits = self._trust_limits()
+        rpos = round(min(0.65, 0.25 + 0.04 * k), 3)
+        rpos_alt = round(max(0.0, rpos - 0.05), 3)
+        shapes = (
+            ((950, 950, rpos), (650, 650, rpos_alt)),
+            ((950, 650, rpos), (650, 950, rpos_alt)),
+            ((900, 900, rpos), (700, 700, rpos_alt)),
+            ((900, 700, rpos), (700, 900, rpos_alt)),
+        )[k % 4]
+        combat = (
+            dict(size_x=900, size_y=700, random_pos_prob=rpos, ally_s_missile=5),
+            dict(size_x=800, size_y=800, random_pos_prob=rpos_alt, ally_speed=2, enemy_speed=3),
+            dict(size_x=700, size_y=900, random_pos_prob=rpos, ally_l_missile=1, enemy_l_missile=2),
+            dict(size_x=850, size_y=850, random_pos_prob=rpos_alt, ally_l_missile=2, enemy_l_missile=3),
+        )[k % 4]
+        proposals = [dict(size_x=x, size_y=y, random_pos_prob=p) for x, y, p in shapes] + [combat]
+        entries, clips = [], {}
+        for params in proposals[:proposal_limit]:
+            entry = CurriculumEntry(f"rule_{next(self._entry_serial)}", **params,
+                                    source="rule_sched", created_t_env=t_env)
+            entry, clipped = self._project_proposal(entry, limits)
+            entries.append(entry)
+            clips[entry.entry_id] = clipped
+        return entries, clips
+
     def _entry_windows(self, entry):
         return [(opponent, window) for (scenario, opponent), window in self._windows.items()
                 if scenario == entry.entry_id and (not entry.opponent_spec or entry.opponent_spec == opponent)]
@@ -364,6 +467,13 @@ class CurriculumDesigner:
         if not active:
             return [_SOURCE] * len(opponents)
         if self.mode == "udr":
+            if self.config.udr_use_anchor:
+                anchor_weight = _clip(self.config.anchor_weight, 0.0, 1.0)
+                return [
+                    _SOURCE if self.rng.random() < anchor_weight
+                    else self._random_entry("udr", self._bounds, source="plr_rand")
+                    for _ in opponents
+                ]
             return [self._random_entry("udr", self._bounds, source="plr_rand") for _ in opponents]
 
         available = set(self._available_opponents)
@@ -683,8 +793,7 @@ class CurriculumDesigner:
             if opponent not in self._available_opponents:
                 opponent = ""
             values = {name: proposal[name] for name in _BOUND_KEYS if name in proposal}
-            if any(type(value) not in (int, float) or (isinstance(value, float) and not math.isfinite(value))
-                   for value in values.values()):
+            if not _valid_proposal_values(proposal):
                 continue
             if not values and not opponent:
                 continue
@@ -692,8 +801,7 @@ class CurriculumDesigner:
             entry = CurriculumEntry(f"llm_{next(self._entry_serial)}", **values,
                                     opponent_spec=opponent, source="llm", created_t_env=t_env,
                                     rationale=rationale if isinstance(rationale, str) else "")
-            entry, clipped = _project(entry, limits)
-            validate_physical(entry.to_scenario_spec(self.rng, opponent, **self._fighter_counts))
+            entry, clipped = self._project_proposal(entry, limits)
             projected_signature = signature(entry)
             if projected_signature == source_signature or projected_signature in seen:
                 continue
@@ -763,19 +871,25 @@ class CurriculumDesigner:
         previous_revert_count = self.reverts_count
         reverts, proposals, clips = [], [], {}
         call = None
-        if self.mode in ("plr_only", "llm_acg"):
+        if self.mode in ("plr_only", "llm_acg", "open_loop_replay", "rule_scheduler"):
             reverts = self._audit(t_env)
         if self.mode == "plr_only":
             proposals = self._random_proposals(t_env, self.config.proposals_per_update)
             self._add_entries(self.plr_pool, proposals)
-        elif self.mode in _LLM_MODES:
-            proposals, clips, call = self._llm_proposals(t_env, opponent_styles or {})
+        elif self.mode in (*_LLM_MODES, "open_loop_replay", "rule_scheduler"):
+            if self.mode == "open_loop_replay":
+                proposals, clips = self._replay_proposals(t_env, max(1, self.config.proposals_per_update))
+            elif self.mode == "rule_scheduler":
+                proposals, clips = self._rule_proposals(t_env, max(1, self.config.proposals_per_update))
+                self._rule_round_idx += 1
+            else:
+                proposals, clips, call = self._llm_proposals(t_env, opponent_styles or {})
             if self.mode == "llm_raw":
                 self._windows = {key: window for key, window in self._windows.items()
                                  if key[0] not in self.llm_frontier}
                 self.llm_frontier.clear()
                 self._add_entries(self.llm_frontier, proposals)
-            elif call["fallback_used"]:
+            elif call and call["fallback_used"]:
                 self._add_entries(self.plr_pool, proposals)
             else:
                 prev = list(self.llm_frontier.values())

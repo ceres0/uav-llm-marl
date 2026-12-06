@@ -17,8 +17,10 @@ for path in (EPYMARL_ROOT, EPYMARL_ROOT / "src"):
         sys.path.insert(0, str(path))
 
 from envs.maca_scenario import (
+    HOLDOUT_GROUPS,
     OOD_GROUPS,
     ScenarioSpec,
+    build_holdout_benchmark_scenarios,
     build_map_dict,
     build_ood_benchmark_scenarios,
     clamp_train_scenario,
@@ -89,6 +91,48 @@ class ScenarioSpecTest(unittest.TestCase):
         self.assertEqual(switch.opponent_spec, "rule:kiting")
         self.assertEqual(switch.opponent_mid_switch_spec, "rule:focus_fire")
         self.assertEqual(switch.opponent_mid_switch_step, 47)
+
+    def test_frozen_holdout_benchmark_groups(self):
+        scenarios = build_holdout_benchmark_scenarios(mid_switch_step=47)
+        self.assertEqual(len(scenarios), 19)
+        self.assertEqual(len({spec.scenario_id for spec in scenarios}), 19)
+        self.assertEqual(Counter(spec.benchmark_group for spec in scenarios), {
+            "ID0": 3, "H1": 3, "H2": 3, "H3": 3, "H4": 3, "H5": 3, "H6": 1,
+        })
+        self.assertEqual(tuple(dict.fromkeys(spec.benchmark_group for spec in scenarios)), ("ID0", *HOLDOUT_GROUPS))
+        for spec in scenarios:
+            with self.subTest(scenario=spec.scenario_id):
+                validate_physical(spec)
+        self.assertEqual(scenarios[:3], build_ood_benchmark_scenarios()[:3])
+        arenas = {
+            "H1": ("holdout_tall_600x1200", {"size_x": 600, "size_y": 1200}),
+            "H2": ("holdout_compact_550", {"size_x": 550, "size_y": 550}),
+            "H3": ("holdout_band_drop", {"ally_r_band": 1, "ally_j_band": 1, "enemy_r_band": 2, "enemy_j_band": 2}),
+            "H4": ("holdout_zero_long_close", {
+                "ally_l_missile": 0, "ally_s_missile": 8, "ally_speed": 2, "enemy_speed": 3,
+            }),
+        }
+        self.assertEqual(scenarios[3:15], [
+            ScenarioSpec(f"{group}_{name}__{rule}", benchmark_group=group, opponent_spec=f"rule:{rule}", **params)
+            for group, (name, params) in arenas.items()
+            for rule in ("attack", "focus_fire", "kiting")
+        ])
+        self.assertEqual(scenarios[15:], [
+            ScenarioSpec("H5_holdout_unseen_opp__explore", benchmark_group="H5", opponent_spec="rule:explore"),
+            ScenarioSpec(
+                "H5_holdout_reverse_switch__focus_to_kiting", benchmark_group="H5",
+                opponent_spec="rule:focus_fire", opponent_mid_switch_step=47, opponent_mid_switch_spec="rule:kiting",
+            ),
+            ScenarioSpec(
+                "H5_holdout_late_switch__attack_to_random_attack", benchmark_group="H5",
+                opponent_spec="rule:attack", opponent_mid_switch_step=67, opponent_mid_switch_spec="rule:random_attack",
+            ),
+            ScenarioSpec(
+                "H6_holdout_compound_tall__focus_to_random_attack", benchmark_group="H6",
+                size_x=600, size_y=1200, random_pos=True, enemy_speed=4,
+                opponent_spec="rule:focus_fire", opponent_mid_switch_step=47, opponent_mid_switch_spec="rule:random_attack",
+            ),
+        ])
 
     def test_materialization_loads_as_native_map_and_reuses_cache(self):
         environment_path = Path(_find_maca_root()) / "environment"
@@ -259,6 +303,7 @@ class OODEvalTest(unittest.TestCase):
             report = e7_ood_eval.run_evaluation(
                 manifest, episodes=1, workers=1, scenario_filter=("ID0", "OOD2"),
             )
+        self.assertEqual(report["suite"], "e7")
         self.assertEqual(report["time_limit"], 300)
         self.assertEqual(len(report["scenarios"]), 6)
         self.assertEqual(len(report["results"]), 6)
@@ -272,6 +317,34 @@ class OODEvalTest(unittest.TestCase):
         )
         self.assertEqual(group["per_group_drop"]["OOD2"], group["ood_drop"])
         self.assertNotIn("win_rate_std", report["by_competitor"]["attack"]["benchmark"]["ID0"])
+        json.dumps(report, allow_nan=False)
+
+    def test_filtered_holdout_evaluation(self):
+        manifest = [{"name": "attack", "group": "rules", "spec": "rule:attack"}]
+        with tempfile.TemporaryDirectory() as directory, patch.dict(
+            os.environ, {"MACA_SCENARIO_CACHE": directory}
+        ):
+            report = e7_ood_eval.run_evaluation(
+                manifest, suite="holdout", episodes=1, workers=1, time_limit=24, mid_switch_step=2,
+                scenario_filter=["ID0", "H3", "H5"],
+            )
+        self.assertEqual(report["suite"], "holdout")
+        self.assertEqual(Counter(row["benchmark_group"] for row in report["results"]), {"ID0": 3, "H3": 3, "H5": 3})
+        h5_rows = [row for row in report["results"] if row["benchmark_group"] == "H5"]
+        self.assertEqual([row["switched_episodes"] for row in h5_rows], [0, 1, 1])
+        for summary in (report["by_group"]["rules"], report["by_competitor"]["attack"]):
+            benchmark = summary["benchmark"]
+            self.assertEqual(tuple(benchmark), ("ID0", "H3", "H5"))
+            self.assertEqual(set(summary["per_group_drop"]), {"H3", "H5"})
+            for metric in ("win_rate", "score_rate"):
+                mean_key = f"{metric}_mean"
+                expected_mean = (benchmark["H3"][mean_key] + benchmark["H5"][mean_key]) / 2
+                self.assertAlmostEqual(summary["OOD_mean"][mean_key], expected_mean)
+                self.assertAlmostEqual(summary["ood_drop"][metric], benchmark["ID0"][mean_key] - expected_mean)
+                for group in ("H3", "H5"):
+                    self.assertAlmostEqual(
+                        summary["per_group_drop"][group][metric], benchmark["ID0"][mean_key] - benchmark[group][mean_key],
+                    )
         json.dumps(report, allow_nan=False)
 
     def test_scenario_id_filter_switch_and_missing_id0(self):

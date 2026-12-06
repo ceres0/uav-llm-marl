@@ -1,6 +1,7 @@
 import json
 from collections import Counter
 from dataclasses import asdict, replace
+from io import StringIO
 from pathlib import Path
 import random
 import subprocess
@@ -547,6 +548,163 @@ class CurriculumDesignerTests(unittest.TestCase):
         self.assertTrue(all(type(value) is float for value in telemetry.values()))
         client.complete_json.assert_not_called()
 
+    def test_fair_baselines_lock_bands_and_opt_in_to_udr_anchor(self):
+        band_fields = ("ally_r_band", "enemy_r_band", "ally_j_band", "enemy_j_band")
+        udr = designer_for("udr", max_band=2, lock_default_bands=True, udr_use_anchor=True, seed=22)
+        batch = udr.sample_batch(2000, 0)
+        counts = Counter(spec.scenario_id for spec in batch)
+        self.assertEqual(set(counts), {"source", "udr"})
+        self.assertAlmostEqual(counts["source"] / len(batch), 0.10, delta=0.02)
+        self.assertTrue(all(getattr(spec, field) == 2 for spec in batch for field in band_fields))
+        self.assertGreater(len({spec.size_x for spec in batch}), 1)
+
+        plr = designer_for("plr_only", max_band=2, lock_default_bands=True, seed=22)
+        proposals = plr.maybe_update(0)["proposals"]
+        self.assertTrue(proposals)
+        self.assertTrue(all(entry[field] == 2 for entry in proposals for field in band_fields))
+        capped = designer_for("udr", max_band=1, lock_default_bands=True)
+        self.assertTrue(all(capped._bounds[field] == (1, 1) for field in band_fields))
+
+        legacy = designer_for("udr", max_band=2, seed=22).sample_batch(128, 0)
+        self.assertEqual({spec.scenario_id for spec in legacy}, {"udr"})
+        for field in band_fields:
+            self.assertEqual({getattr(spec, field) for spec in legacy}, {1, 2})
+
+    @patch.object(CurriculumDesigner, "_build_llm_client")
+    def test_replay_rounds_rotate_through_audited_pools(self, build_llm):
+        recorded = CurriculumEntry(
+            "llm_recorded", size_x=990, size_y=700, random_pos_prob=0.9, ally_r_band=3,
+            opponent_spec=OPPONENTS[1], source="llm", status="mastered", created_t_env=1,
+        )
+        rounds = [
+            {"proposals": [recorded.to_dict(), {"size_x": 750}]},
+            {"proposals": [{"size_x": 820, "size_y": 730, "opponent_spec": "rule:explore"}]},
+        ]
+        with tempfile.TemporaryDirectory() as directory:
+            schedule = Path(directory) / "history.jsonl"
+            schedule.write_text(
+                "invalid json\n" + "\n".join(map(json.dumps, rounds)) + "\n", encoding="utf-8",
+            )
+            designer = designer_for(
+                "open_loop_replay", replay_schedule_path=str(schedule), max_band=2, seed=42,
+                warm_start_steps=10, update_interval_steps=5, proposals_per_update=1,
+                min_eval_episodes=2, window_episodes=2, max_pool_size=4,
+            )
+
+        source = ScenarioSpec("source")
+        record_results(designer, source, 0, 2)
+        self.assertIsNone(designer.maybe_update(9))
+        first_update = designer.maybe_update(10)
+        first, = designer.llm_frontier.values()
+        self.assertEqual(first, replace(
+            recorded, entry_id="replay_1", size_x=950, random_pos_prob=0.7, ally_r_band=2,
+            source="replay", status="active", created_t_env=10,
+        ))
+        self.assertEqual(first_update["clipped_dims"][first.entry_id]["size_x"], (990, 950))
+        self.assertIsNone(first_update["call_id"])
+        self.assertFalse(designer.plr_pool)
+        record_results(designer, first.to_scenario_spec(random.Random(0), first.opponent_spec), 0, 2)
+
+        self.assertIsNone(designer.maybe_update(14))
+        self.assertFalse(designer.maybe_update(15)["reverts"])
+        second, = designer.llm_frontier.values()
+        self.assertEqual((second.size_x, second.size_y, second.opponent_spec), (820, 730, ""))
+        self.assertEqual(designer.plr_pool, {first.entry_id: first})
+        counts = Counter(spec.scenario_id for spec in designer.sample_batch(2000, 15))
+        for entry_id, weight in (("source", 0.10), (first.entry_id, 0.20), (second.entry_id, 0.70)):
+            self.assertAlmostEqual(counts[entry_id] / 2000, weight, delta=0.03)
+
+        record_results(designer, source, 1, 2)
+        updated = designer.maybe_update(20)
+        reverted, = updated["reverts"]
+        self.assertEqual(reverted["source"], "revert_halfstep")
+        self.assertEqual(designer.plr_pool[first.entry_id].status, "too_hard")
+        self.assertIn(second.entry_id, designer.plr_pool)
+        third, = designer.llm_frontier.values()
+        self.assertNotEqual(third.entry_id, second.entry_id)
+        self.assertEqual(third.arena_params(), second.arena_params())
+
+        record_results(designer, source, 0, 2)
+        self.assertIsNone(designer.maybe_update(25))
+        self.assertEqual({spec.scenario_id for spec in designer.sample_batch(16, 25)}, {"source"})
+        record_results(designer, source, 2, 2)
+        self.assertEqual(designer.maybe_update(30)["pool_size"], 4)
+        self.assertNotIn(first.entry_id, designer.plr_pool)
+        self.assertEqual(designer.llm_calls, 0)
+        build_llm.assert_not_called()
+
+    def test_replay_schedule_resolves_relative_to_epymarl(self):
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            schedule = root / f"{root.name}_schedule.jsonl"
+            schedule.write_text('{"proposals": [{"size_x": 900}]}\n', encoding="utf-8")
+            config = CurriculumConfig.from_dict({
+                "enabled": True, "mode": "open_loop_replay", "warm_start_steps": 0,
+                "replay_schedule_path": f"  {schedule.name}  ",
+            })
+            with patch("llm_marl.curriculum_designer.__file__", root / "src/llm_marl/curriculum_designer.py"):
+                designer = CurriculumDesigner(config)
+            self.assertEqual(designer.maybe_update(0)["proposals"][0]["size_x"], 900)
+
+    def test_replay_schedule_rejects_missing_or_unusable_files(self):
+        with tempfile.TemporaryDirectory() as directory:
+            missing = Path(directory) / "missing.jsonl"
+            invalid = Path(directory) / "invalid.jsonl"
+            invalid.write_text(
+                '{"proposals": []}\n{"proposals": [{} , 1]}\n{"proposals": [{"size_x": null}]}\n',
+                encoding="utf-8",
+            )
+            for path, message in (("", "replay_schedule_path"), (missing, "Cannot read replay schedule"),
+                                  (invalid, "no valid proposal rounds")):
+                with self.subTest(path=path), self.assertRaisesRegex(ValueError, message):
+                    designer_for("open_loop_replay", replay_schedule_path=str(path))
+
+    @patch.object(CurriculumDesigner, "_build_llm_client")
+    def test_rule_scheduler_rotates_arenas_and_single_combat_axes(self, build_llm):
+        designer = designer_for("rule_scheduler", max_band=2, min_eval_episodes=2, update_interval_steps=1)
+        rounds = (
+            (((950, 950, 0.25), (650, 650, 0.20), (900, 700, 0.25)), {"ally_s_missile": 5}),
+            (((950, 650, 0.29), (650, 950, 0.24), (800, 800, 0.24)), {"ally_speed": 2}),
+            (((900, 900, 0.33), (700, 700, 0.28), (700, 900, 0.33)), {"ally_l_missile": 1}),
+            (((900, 700, 0.37), (700, 900, 0.32), (850, 850, 0.32)), {"enemy_l_missile": 3}),
+        )
+        defaults = CurriculumEntry("source").arena_params()
+        previous_ids = set()
+        for t_env, (shapes, adjustment) in enumerate(rounds):
+            with self.subTest(t_env=t_env):
+                update = designer.maybe_update(t_env)
+                entries = list(designer.llm_frontier.values())
+                self.assertEqual(len(entries), 3)
+                self.assertLessEqual(update["pool_size"], 9)
+                self.assertTrue(previous_ids.issubset(designer.plr_pool))
+                self.assertIsNone(update["call_id"])
+                for entry, (x, y, probability), changes in zip(entries, shapes, ({}, {}, adjustment)):
+                    self.assertEqual(entry.source, "rule_sched")
+                    self.assertTrue(entry.entry_id.startswith("rule_"))
+                    self.assertEqual(entry.opponent_spec, "")
+                    self.assertEqual(entry.arena_params(), {
+                        **defaults, "size_x": x, "size_y": y, "random_pos_prob": probability, **changes,
+                    })
+                previous_ids = set(designer.llm_frontier)
+                spec = entries[0].to_scenario_spec(random.Random(0), OPPONENTS[0])
+                self.assert_train_arena(spec)
+                record_results(designer, spec, 1, 2)
+        self.assertEqual(designer.llm_calls, 0)
+        build_llm.assert_not_called()
+
+    def test_rule_scheduler_projects_to_trust_region(self):
+        designer = designer_for(
+            "rule_scheduler", trust_region_size_delta=20, trust_region_random_pos_delta=0.10,
+            trust_region_missile_delta=0, proposals_per_update=4,
+        )
+        summary = designer.maybe_update(0)
+        large, small, adjustment = summary["proposals"]
+        self.assertEqual((large["size_x"], large["size_y"], large["random_pos_prob"]), (820, 820, 0.10))
+        self.assertEqual((small["size_x"], small["size_y"], small["random_pos_prob"]), (780, 780, 0.10))
+        self.assertEqual(adjustment["ally_s_missile"], 4)
+        self.assertEqual(summary["clipped_dims"][adjustment["entry_id"]]["ally_s_missile"], (5, 4))
+        self.assertEqual(len(designer_for("rule_scheduler", proposals_per_update=0).maybe_update(0)["proposals"]), 1)
+
     def test_seeded_baseline_sampling_trajectories(self):
         expected = {
             "off": [[("source", 800, 800, False)] * 3] * 3,
@@ -723,6 +881,44 @@ class CurriculumIntegrationTests(unittest.TestCase):
             result = subprocess.run(command + extra, cwd=ROOT, capture_output=True, text=True)
             self.assertEqual(result.returncode, 0, result.stderr)
             self.assertEqual([method for method in expected if f"_{method}_s42" in result.stdout], included)
+
+    def test_supplementary_suite_methods_are_opt_in(self):
+        expected = {
+            "Abl_OpenLoop_Replay": {"curriculum.mode=open_loop_replay"},
+            "Abl_Rule_Scheduler": {"curriculum.mode=rule_scheduler"},
+            "B5_UDR_fair": {"curriculum.mode=udr", "curriculum.lock_default_bands=True", "curriculum.udr_use_anchor=True"},
+            "B5_PLR_fair": {"curriculum.mode=plr_only", "curriculum.lock_default_bands=True"},
+        }
+        (default_replay,), _ = suite.build_suite_jobs(methods="Abl_OpenLoop_Replay")
+        self.assertIn(
+            "curriculum.replay_schedule_path=results_llm_acg/llm_acg_5v5_sparse_p1/card/"
+            "llm_acg_5v5_sparse_p1_Ours_LLM_ACG_s42/curriculum_history.jsonl", default_replay["extra"],
+        )
+        methods = ",".join(expected)
+        with tempfile.TemporaryDirectory() as directory:
+            schedule = str(Path(directory) / "custom history.jsonl")
+            jobs, _ = suite.build_suite_jobs(methods=methods, replay_schedule=schedule, results_root=directory)
+            expected["Abl_OpenLoop_Replay"].add(f"curriculum.replay_schedule_path={schedule}")
+            self.assertEqual([job["method"] for job in jobs], list(expected))
+            for job in jobs:
+                with self.subTest(method=job["method"]):
+                    self.assertEqual(job["config"], "Finetuned-LLM-ACG-OA-QMIX")
+                    self.assertTrue(job["uses_profile_llm"])
+                    self.assertFalse(job["uses_curr_llm"])
+                    self.assertEqual({arg for arg in job["extra"] if arg.startswith("curriculum.")}, {
+                        "curriculum.enabled=True", *expected[job["method"]],
+                    })
+            with patch.object(suite, "build_suite_jobs", wraps=suite.build_suite_jobs) as build, patch(
+                "sys.stdout", new_callable=StringIO,
+            ) as stdout:
+                result = suite.main([
+                    "--dry-run", "--methods", methods, "--replay-schedule", schedule, "--results-root", directory,
+                ])
+            self.assertEqual(result, 0)
+            self.assertEqual(build.call_args.kwargs["replay_schedule"], schedule)
+            self.assertIn("jobs=4", stdout.getvalue())
+            for job in jobs:
+                self.assertIn(f"{job['label']} ({job['config']}, profile_llm=True, curr_llm=False)", stdout.getvalue())
 
     def test_suite_completion_requires_both_llm_streams(self):
         with tempfile.TemporaryDirectory() as temp:
