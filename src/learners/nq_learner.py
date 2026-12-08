@@ -6,6 +6,12 @@ from components.episode_buffer import EpisodeBatch
 from components.standarize_stream import RunningMeanStd
 from learners.pbrs_utils import LearnerPBRSHelper
 from modules.critics.opponent_aux import OpponentAuxHead, masked_aux_loss
+from modules.critics.traditional_om import (
+    DPIQNPolicyInferenceHead,
+    ENEMY_ACTION_TARGET_DIM_PER_UNIT,
+    LIAMOpponentModel,
+    extract_maca_enemy_targets,
+)
 from modules.mixers.nmix import Mixer
 from modules.mixers.oa_qmix import OAQMixer
 from modules.mixers.vdn import VDNMixer
@@ -26,12 +32,20 @@ class NQLearner:
     def __init__(self, mac, scheme, logger, args):
         self.args = args
         self.n_agents = args.n_agents
+        self.n_enemies = int(getattr(args, "n_enemies", args.n_agents))
         self.mac = mac
         self.logger = logger
 
         self.last_target_update_episode = 0
         self.device = th.device("cuda" if args.use_cuda else "cpu")
         self.params = list(mac.parameters())
+
+        liam_enabled = bool(getattr(args, "liam_om_enabled", False))
+        if liam_enabled:
+            opponent_cfg = (getattr(args, "card", None) or {}).get("opponent", {})
+            if opponent_cfg.get("enabled", False):
+                raise ValueError("liam_om_enabled and card.opponent.enabled are mutually exclusive")
+            args.opp_profile_dim = int(getattr(args, "liam_embed_dim", 8) or 8)
 
         if args.mixer == "vdn":
             assert args.common_reward, "VDN only supports common reward setting"
@@ -68,6 +82,39 @@ class NQLearner:
                 n_agents=args.n_agents,
             )
             self.params += list(self.aux_head.parameters())
+
+        self.liam_om = None
+        self.target_liam_encoder = None
+        if liam_enabled:
+            if not isinstance(self.mixer, OAQMixer):
+                raise ValueError("liam_om_enabled requires an OAQMixer")
+            obs_dim = getattr(args, "obs_shape", None)
+            if obs_dim is None:
+                obs_dim = scheme["obs"]["vshape"]
+            if isinstance(obs_dim, (tuple, list)):
+                (obs_dim,) = obs_dim  # MaCA has flat observations.
+            self.liam_om = LIAMOpponentModel(
+                obs_dim=obs_dim,
+                n_actions=args.n_actions,
+                n_enemies=self.n_enemies,
+                hidden_dim=int(getattr(args, "liam_hidden_dim", 64)),
+                embed_dim=args.opp_profile_dim,
+            )
+            self.target_liam_encoder = copy.deepcopy(self.liam_om.encoder)
+            self.liam_recon_weight = float(getattr(args, "liam_recon_weight", 1.0))
+            self.liam_detach_z = bool(getattr(args, "liam_detach_z", True))
+            self.params += list(self.liam_om.parameters())
+
+        self.dpiqn_head = None
+        if getattr(args, "dpiqn_om_enabled", False):
+            hidden_dim = int(getattr(args, "rnn_hidden_dim", getattr(args, "hidden_dim", 64)))
+            self.dpiqn_head = DPIQNPolicyInferenceHead(
+                input_dim=hidden_dim,
+                hidden_dim=int(getattr(args, "dpiqn_hidden_dim", 64)),
+                action_target_dim=self.n_enemies * ENEMY_ACTION_TARGET_DIM_PER_UNIT,
+            )
+            self.dpiqn_aux_weight = float(getattr(args, "dpiqn_aux_weight", 0.2))
+            self.params += list(self.dpiqn_head.parameters())
 
         self.logger.console_logger.info(
             f"Finetuned Mixer ({self.mixer.__class__.__name__}) Size: {get_parameters_num(self.mixer.parameters())}"
@@ -136,7 +183,7 @@ class NQLearner:
         for t in range(batch.max_seq_length):
             agent_outs = self.mac.forward(batch, t=t)
             mac_out.append(agent_outs)
-            if self.aux_head is not None:
+            if self.aux_head is not None or self.dpiqn_head is not None:
                 mac_hidden.append(
                     self.mac.hidden_states.reshape(batch.batch_size, self.n_agents, -1)
                 )
@@ -170,10 +217,15 @@ class NQLearner:
             )
 
             if isinstance(self.target_mixer, OAQMixer):
+                target_opp_profile = (
+                    self.target_liam_encoder(batch["obs"], batch["actions_onehot"])
+                    if self.target_liam_encoder is not None
+                    else (batch["opp_profile"] if has_opp_profile else None)
+                )
                 target_max_qvals = self.target_mixer(
                     target_max_qvals,
                     batch["state"],
-                    batch["opp_profile"] if has_opp_profile else None,
+                    target_opp_profile,
                     shaping_weights=w_mix_full,
                 )
             else:
@@ -190,7 +242,7 @@ class NQLearner:
                     qvals = self.target_mixer(
                         qvals,
                         batch["state"],
-                        batch["opp_profile"] if has_opp_profile else None,
+                        target_opp_profile,
                         shaping_weights=w_mix_full,
                     )
                 else:
@@ -221,14 +273,20 @@ class NQLearner:
             self.ret_ms.update(targets, mask=mask)
             targets = (targets - self.ret_ms.mean) / th.sqrt(self.ret_ms.var)
 
+        z_full = None
         if isinstance(self.mixer, OAQMixer):
+            if self.liam_om is not None:
+                z_full = self.liam_om.encode(batch["obs"], batch["actions_onehot"])
+                z_mix = z_full[:, :-1].detach() if self.liam_detach_z else z_full[:, :-1]
+            else:
+                z_mix = batch["opp_profile"][:, :-1] if has_opp_profile else None
             w_mix = (
                 w_mix_full[:, :-1] if w_mix_full is not None else None
             )
             chosen_action_qvals = self.mixer(
                 chosen_action_qvals,
                 batch["state"][:, :-1],
-                batch["opp_profile"][:, :-1] if has_opp_profile else None,
+                z_mix,
                 shaping_weights=w_mix,
             )
         else:
@@ -267,6 +325,22 @@ class NQLearner:
             )
             loss = loss + self.args.opponent_aux_loss_weight * aux_loss
 
+        om_metrics = {}
+        if self.liam_om is not None or self.dpiqn_head is not None:
+            targets_om = extract_maca_enemy_targets(batch["state"], self.n_agents, self.n_enemies)
+            if self.liam_om is not None:
+                liam_loss, liam_metrics = self.liam_om.compute_recon_loss(
+                    z_full[:, :-1], targets_om, mask
+                )
+                loss = loss + self.liam_recon_weight * liam_loss
+                om_metrics.update(liam_metrics)
+            if self.dpiqn_head is not None:
+                dpiqn_loss, dpiqn_metrics = self.dpiqn_head.compute_aux_loss(
+                    mac_hidden[:, :-1], targets_om, mask, avail_actions=avail_actions
+                )
+                loss = loss + self.dpiqn_aux_weight * dpiqn_loss
+                om_metrics.update(dpiqn_metrics)
+
         self.optimiser.zero_grad()
         loss.backward()
         grad_norm = th.nn.utils.clip_grad_norm_(self.params, self.args.grad_norm_clip)
@@ -282,7 +356,13 @@ class NQLearner:
             if isinstance(self.mixer, OAQMixer):
                 self.logger.log_stat("oa_qmix_enabled", 1.0, t_env)
                 self.logger.log_stat("critic_input_dim", self.mixer.critic_input_dim, t_env)
-                if has_opp_profile:
+                if z_full is not None:
+                    self.logger.log_stat(
+                        "opp_profile_norm",
+                        z_full[:, :-1].detach().norm(dim=-1).mean().item(),
+                        t_env,
+                    )
+                elif has_opp_profile:
                     self.logger.log_stat(
                         "opp_profile_norm",
                         batch["opp_profile"][:, :-1].norm(dim=-1).mean().item(),
@@ -291,6 +371,8 @@ class NQLearner:
             if aux_metrics is not None:
                 for key, value in aux_metrics.items():
                     self.logger.log_stat("aux/" + key, value, t_env)
+            for key, value in om_metrics.items():
+                self.logger.log_stat(key, value, t_env)
             self.pbrs.log_stats(self.logger, pbrs_stats, t_env)
             self.logger.log_stat(
                 "grad_norm",
@@ -319,6 +401,8 @@ class NQLearner:
         self.target_mac.load_state(self.mac)
         if self.mixer is not None:
             self.target_mixer.load_state_dict(self.mixer.state_dict())
+        if self.liam_om is not None:
+            self.target_liam_encoder.load_state_dict(self.liam_om.encoder.state_dict())
 
     def cuda(self):
         self.mac.cuda()
@@ -328,6 +412,11 @@ class NQLearner:
             self.target_mixer.cuda()
         if self.aux_head is not None:
             self.aux_head.cuda()
+        if self.liam_om is not None:
+            self.liam_om.cuda()
+            self.target_liam_encoder.cuda()
+        if self.dpiqn_head is not None:
+            self.dpiqn_head.cuda()
 
     def save_models(self, path):
         self.mac.save_models(path)
@@ -335,6 +424,10 @@ class NQLearner:
             th.save(self.mixer.state_dict(), "{}/mixer.th".format(path))
         if self.aux_head is not None:
             th.save(self.aux_head.state_dict(), "{}/opponent_aux.th".format(path))
+        if self.liam_om is not None:
+            th.save(self.liam_om.state_dict(), f"{path}/liam_om.th")
+        if self.dpiqn_head is not None:
+            th.save(self.dpiqn_head.state_dict(), f"{path}/dpiqn_head.th")
         th.save(self.optimiser.state_dict(), "{}/opt.th".format(path))
 
     def load_models(self, path):
@@ -351,6 +444,12 @@ class NQLearner:
                     map_location=lambda storage, loc: storage,
                 )
             )
+        if self.liam_om is not None:
+            self.liam_om.load_state_dict(th.load(f"{path}/liam_om.th", map_location="cpu"))
+        if self.dpiqn_head is not None:
+            self.dpiqn_head.load_state_dict(th.load(f"{path}/dpiqn_head.th", map_location="cpu"))
         self.optimiser.load_state_dict(
             th.load("{}/opt.th".format(path), map_location=lambda storage, loc: storage)
         )
+        if self.liam_om is not None or self.dpiqn_head is not None:
+            self._update_targets()

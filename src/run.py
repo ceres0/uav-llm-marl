@@ -150,6 +150,8 @@ def run_sequential(args, logger):
         args.n_agents = env_info["n_agents"]
         args.n_actions = env_info["n_actions"]
         args.state_shape = env_info["state_shape"]
+        args.obs_shape = env_info["obs_shape"]
+        args.n_enemies = int(env_info.get("n_enemies", args.n_agents))
 
         opponent_cfg = getattr(args, "card", {}).get("opponent", {})
         opponent_enabled = bool(opponent_cfg.get("enabled", False))
@@ -183,6 +185,8 @@ def run_sequential(args, logger):
                 runner.set_card_runtime(card_runtime)
             profile_dim = int(profile_cfg.get("vector_dim", 8) or 8)
         args.opp_profile_dim = profile_dim if opponent_enabled else 0
+        if bool(getattr(args, "liam_om_enabled", False)) and not opponent_enabled:
+            args.opp_profile_dim = int(getattr(args, "liam_embed_dim", 8) or 8)
 
         pbrs_cfg = getattr(args, "pbrs", {}) or {}
         pbrs_enabled = bool(pbrs_cfg.get("enabled", False))
