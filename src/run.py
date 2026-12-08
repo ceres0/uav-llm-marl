@@ -13,6 +13,7 @@ from types import SimpleNamespace as SN
 import torch as th
 
 from envs.maca_opponent_pool import OpponentPool
+from envs.maca_scenario import MAP_PROFILES, normalize_map_name
 from llm_marl.curriculum_designer import CurriculumConfig, CurriculumDesigner
 from llm_marl.runtime import build_card_runtime
 from llm_marl.shaping_weights import ShapingWeightManager
@@ -218,15 +219,26 @@ def run_sequential(args, logger):
             output_dir = getattr(card_runtime, "output_dir", None) or os.path.join(
                 args.local_results_path, "card", args.unique_token,
             )
+            map_name = str((getattr(args, "env_args", {}) or {}).get("map_name", "5v5"))
+            try:
+                source = MAP_PROFILES[normalize_map_name(map_name)]["source"]
+            except ValueError:
+                source = None
+            if source and source["n_side1_detectors"] + source["n_side1_fighters"] == env_info["n_agents"]:
+                scenario_args = {"map_name": map_name}
+            else:
+                scenario_args = {
+                    "n_side1_fighters": env_info["n_agents"],
+                    "n_side2_fighters": env_info.get("n_enemies", env_info["n_agents"]),
+                }
             curriculum_designer = CurriculumDesigner(
                 curriculum_config,
                 output_dir=output_dir,
                 seed=args.seed,
-                n_side1_fighters=env_info["n_agents"],
-                n_side2_fighters=env_info.get("n_enemies", env_info["n_agents"]),
                 default_opponents=opponent_pool.rules if opponent_pool is not None else None,
                 # MaCA's native radar and jamming lookups use indices 0 through 2.
                 max_band=2,
+                **scenario_args,
             )
             runner.set_curriculum_designer(curriculum_designer)
 

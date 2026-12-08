@@ -22,6 +22,7 @@ MAP_ALIASES = {
     "10v10": "1000_1000_fighter10v10",
     "fighter10v10": "1000_1000_fighter10v10",
     "2_10_vs_2_10": "1000_1000_2_10_vs_2_10",
+    "12v12": "1000_1000_2_10_vs_2_10",
 }
 
 
@@ -723,10 +724,16 @@ class MaCAWrapper(MultiAgentEnv):
             scenario_id = "source"
         else:
             spec = coerce_scenario_spec(scenario)
-            if (spec.n_side1_fighters, spec.n_side2_fighters) != (self.n_agents, self.n_enemies):
+            scenario_counts = (
+                spec.n_side1_detectors, spec.n_side1_fighters, spec.n_side2_detectors, spec.n_side2_fighters,
+            )
+            wrapper_counts = (
+                self.n_ally_detectors, self.n_ally_fighters, self.n_enemy_detectors, self.n_enemy_fighters,
+            )
+            if scenario_counts != wrapper_counts:
                 raise ValueError(
-                    "Scenario fighter counts must match the wrapper team sizes "
-                    f"({self.n_agents}, {self.n_enemies})"
+                    "Scenario detector and fighter counts must match the wrapper teams "
+                    f"(got {scenario_counts}, expected {wrapper_counts})"
                 )
             map_path = materialize_map_file(spec, self.scenario_cache_dir)
             random_pos = bool(spec.random_pos)

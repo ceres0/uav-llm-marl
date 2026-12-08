@@ -33,13 +33,13 @@ RATE_METRICS = ("win_rate", "score_rate")
 
 
 def _eval_task(task):
-    competitor, scenario, episodes, epsilon, seed, time_limit = task
+    competitor, scenario, episodes, epsilon, seed, time_limit, map_name = task
     red_spec = competitor["spec"]
     if competitor["resolved_checkpoint"]:
         red_spec = f"policy:{competitor['resolved_checkpoint']}"
 
     env = MaCAWrapper(
-        map_name="5v5", seed=seed, time_limit=time_limit,
+        map_name=map_name, seed=seed, time_limit=time_limit,
         reward_profile="sparse", opponent_epsilon=epsilon,
     )
     options = {"scenario_spec": scenario.to_dict()}
@@ -138,7 +138,8 @@ def _summarize(competitor_rows, *, include_std, benchmark_groups=BENCHMARK_GROUP
 
 
 def run_evaluation(competitors, *, episodes=24, epsilon=0.0, seed=42, workers=2,
-                   time_limit=300, mid_switch_step=60, scenario_filter=(), suite: str = "e7") -> dict:
+                   time_limit=300, mid_switch_step=60, scenario_filter=(), suite: str = "e7",
+                   map_name: str = "5v5") -> dict:
     if suite not in _SUITES:
         raise ValueError(f"Unknown benchmark suite {suite!r}")
     build_scenarios, benchmark_groups = _SUITES[suite]
@@ -156,7 +157,7 @@ def run_evaluation(competitors, *, episodes=24, epsilon=0.0, seed=42, workers=2,
         raise ValueError("Manifest competitor names must be unique")
     competitors = crossplay._normalize_competitors(competitors, epsilon)
 
-    scenarios = build_scenarios(mid_switch_step)
+    scenarios = build_scenarios(mid_switch_step, map_name=map_name)
     if scenario_filter:
         selected = set(scenario_filter)
         scenarios = [
@@ -167,7 +168,7 @@ def run_evaluation(competitors, *, episodes=24, epsilon=0.0, seed=42, workers=2,
             raise ValueError("Scenario filter did not match any scenario IDs or benchmark groups")
 
     tasks = [
-        (competitor, scenario, episodes, epsilon, seed, time_limit)
+        (competitor, scenario, episodes, epsilon, seed, time_limit, map_name)
         for competitor in competitors for scenario in scenarios
     ]
     if workers == 1:
@@ -183,6 +184,7 @@ def run_evaluation(competitors, *, episodes=24, epsilon=0.0, seed=42, workers=2,
         rows.setdefault(row["benchmark_group"], []).append(row)
     return {
         "suite": suite,
+        "map_name": map_name,
         "time_limit": time_limit,
         "episodes": episodes,
         "epsilon": epsilon,
@@ -205,6 +207,7 @@ def main(argv=None):
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--manifest", required=True, type=Path)
     parser.add_argument("--suite", choices=tuple(_SUITES), default="e7")
+    parser.add_argument("--map", dest="map_name", default="5v5")
     parser.add_argument("--episodes", type=int, default=24)
     parser.add_argument("--epsilon", type=float, default=0.0)
     parser.add_argument("--seed", type=int, default=42)
@@ -218,7 +221,7 @@ def main(argv=None):
     report = run_evaluation(
         competitors, episodes=args.episodes, epsilon=args.epsilon, seed=args.seed,
         workers=args.workers, time_limit=args.time_limit, mid_switch_step=args.mid_switch_step,
-        scenario_filter=split_specs(args.scenarios), suite=args.suite,
+        scenario_filter=split_specs(args.scenarios), suite=args.suite, map_name=args.map_name,
     )
     out_json = args.out_json or Path(f"results_llm_acg/{args.suite}_ood.json")
     write_json(Path(crossplay.EPYMARL_ROOT) / out_json, report)

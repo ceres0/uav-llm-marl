@@ -885,7 +885,7 @@ class CurriculumIntegrationTests(unittest.TestCase):
     def test_supplementary_suite_methods_are_opt_in(self):
         expected = {
             "Abl_OpenLoop_Replay": {"curriculum.mode=open_loop_replay"},
-            "Abl_Rule_Scheduler": {"curriculum.mode=rule_scheduler"},
+            "Abl_Rule_Scheduler": {"curriculum.mode=rule_scheduler", "curriculum.lock_default_bands=True"},
             "B5_UDR_fair": {"curriculum.mode=udr", "curriculum.lock_default_bands=True", "curriculum.udr_use_anchor=True"},
             "B5_PLR_fair": {"curriculum.mode=plr_only", "curriculum.lock_default_bands=True"},
         }
@@ -938,6 +938,110 @@ class CurriculumIntegrationTests(unittest.TestCase):
             self.assertTrue(suite.is_job_completed(job))
             metrics_path.write_text(json.dumps({"test_battle_won_mean": {"steps": [91], "values": [0.5]}}))
             self.assertFalse(suite.is_job_completed(job))
+
+
+class MultiMapCurriculumTests(unittest.TestCase):
+    cases = {
+        "3v3": (600, 3, 0, 3, (450, 750), (2, 3), 100),
+        "10v10": (1000, 2, 0, 10, (800, 1200), (1, 3), 150),
+        "2_10_vs_2_10": (1000, 3, 2, 10, (800, 1200), (2, 3), 150),
+    }
+
+    def test_source_bounds_trust_region_and_partial_llm_proposals(self):
+        for name, (size, speed, detectors, fighters, bounds, speed_bounds, delta) in self.cases.items():
+            with self.subTest(map_name=name):
+                llm = client_with({"size_x": size + 300}, {"ally_s_missile": 5})
+                designer = designer_for("llm_acg", map_name=name, llm_client=llm, max_radar_band=2)
+                source, = designer.sample_batch(1, 0)
+                self.assertEqual(source, ScenarioSpec(
+                    "source", size_x=size, size_y=size, ally_speed=speed, enemy_speed=speed,
+                    n_side1_detectors=detectors, n_side2_detectors=detectors,
+                    n_side1_fighters=fighters, n_side2_fighters=fighters, opponent_spec=source.opponent_spec,
+                ))
+                update = designer.maybe_update(0)
+                self.assertFalse(update["fallback_used"])
+                prompt = json.loads(llm.complete_json.call_args.args[1])
+                self.assertEqual(prompt["source_defaults"]["size_x"], size)
+                self.assertEqual(prompt["train_bounds"]["size_x"], list(bounds))
+                self.assertEqual(prompt["train_bounds"]["ally_speed"], list(speed_bounds))
+                self.assertEqual(prompt["train_bounds"]["ally_r_band"], [1, 2])
+                self.assertEqual(prompt["train_bounds"]["ally_j_band"], [1, 3])
+                self.assertEqual(prompt["allowed_intervals"]["size_x"], [size - delta, size + delta])
+                wide, loadout = update["proposals"]
+                self.assertEqual((wide["size_x"], wide["size_y"]), (size + delta, size))
+                self.assertEqual((loadout["size_x"], loadout["size_y"], loadout["ally_s_missile"]), (size, size, 5))
+                for proposal in (wide, loadout):
+                    self.assertEqual((proposal["ally_speed"], proposal["enemy_speed"]), (speed, speed))
+
+    def test_partial_replay_proposals_inherit_the_active_map(self):
+        with tempfile.TemporaryDirectory() as directory:
+            schedule = Path(directory) / "curriculum_history.jsonl"
+            schedule.write_text('{"proposals": [{"ally_s_missile": 5}]}\n', encoding="utf-8")
+            for name, (size, speed, *_) in self.cases.items():
+                with self.subTest(map_name=name):
+                    designer = designer_for("open_loop_replay", map_name=name, replay_schedule_path=str(schedule))
+                    proposal, = designer.maybe_update(0)["proposals"]
+                    self.assertEqual((proposal["size_x"], proposal["size_y"], proposal["ally_s_missile"]), (size, size, 5))
+                    self.assertEqual((proposal["ally_speed"], proposal["enemy_speed"]), (speed, speed))
+
+    def test_rule_scheduler_uses_profile_geometry_and_speed(self):
+        for name, (size, speed, _, _, (lo, hi), _, _) in self.cases.items():
+            with self.subTest(map_name=name):
+                designer = designer_for(
+                    "rule_scheduler", map_name=name, trust_region_size_delta=250, update_interval_steps=1,
+                    lock_default_bands=True,
+                )
+                mid_lo, mid_hi, mild_hi = (500, 700, 650) if name == "3v3" else (870, 1130, 1070)
+                for t_env, (shapes, adjustment) in enumerate((
+                    (((hi, hi), (lo, lo), (mid_hi, mid_lo)), {"ally_s_missile": 5}),
+                    (((hi, lo), (lo, hi), (size, size)), {"ally_speed": 2, "enemy_speed": 3}),
+                    (((mid_hi, mid_hi), (mid_lo, mid_lo), (mid_lo, mid_hi)), {"ally_l_missile": 1}),
+                    (((mid_hi, mid_lo), (mid_lo, mid_hi), (mild_hi, mild_hi)), {"enemy_l_missile": 3}),
+                )):
+                    proposals = designer.maybe_update(t_env)["proposals"]
+                    self.assertEqual(tuple((p["size_x"], p["size_y"]) for p in proposals), shapes)
+                    for proposal, changes in zip(proposals, ({}, {}, adjustment)):
+                        self.assertEqual((proposal["ally_speed"], proposal["enemy_speed"]),
+                                         (changes.get("ally_speed", speed), changes.get("enemy_speed", speed)))
+                        for field, value in changes.items():
+                            self.assertEqual(proposal[field], value)
+
+    def test_fair_udr_scenarios_roundtrip_through_native_wrapper(self):
+        band_fields = ("ally_r_band", "ally_j_band", "enemy_r_band", "enemy_j_band")
+        for name, (size, speed, detectors, fighters, _, _, _) in self.cases.items():
+            with self.subTest(map_name=name), tempfile.TemporaryDirectory() as cache:
+                designer = designer_for("udr", map_name=name, lock_default_bands=True, udr_use_anchor=True,
+                                        anchor_weight=0.5, max_band=2, seed=17)
+                specs = designer.sample_batch(24, 0)
+                self.assertEqual({spec.scenario_id for spec in specs}, {"source", "udr"})
+                for spec in specs:
+                    self.assertEqual(tuple(getattr(spec, field) for field in band_fields), (2, 2, 2, 2))
+                    self.assertFalse(train_bound_violations(replace(spec, random_pos=False), map_name=name))
+                    self.assertEqual((spec.n_side1_detectors, spec.n_side1_fighters,
+                                      spec.n_side2_detectors, spec.n_side2_fighters),
+                                     (detectors, fighters, detectors, fighters))
+
+                explicit = CurriculumEntry("explicit", size_x=size, size_y=size, ally_speed=speed, enemy_speed=speed)
+                explicit_spec = explicit.to_scenario_spec(
+                    random.Random(0), "rule:attack", n_side1_detectors=detectors, n_side2_detectors=detectors,
+                    n_side1_fighters=fighters, n_side2_fighters=fighters,
+                )
+                env = MaCAWrapper(map_name=name, time_limit=4, scenario_cache_dir=cache)
+                try:
+                    for spec in (explicit_spec, next(spec for spec in specs if spec.scenario_id == "udr")):
+                        env.reset(seed=17, options={"scenario_spec": spec})
+                        self.assertEqual((env.scenario_id, env.size_x, env.size_y, env.n_agents),
+                                         (spec.scenario_id, spec.size_x, spec.size_y, detectors + fighters))
+                finally:
+                    env.close()
+
+    def test_replay_schedule_defaults_to_the_selected_map(self):
+        for name in ("5v5", *self.cases):
+            with self.subTest(map_name=name):
+                (job,), _ = suite.build_suite_jobs(methods="Abl_OpenLoop_Replay", map_name=name)
+                prefix = f"llm_acg_{name}_sparse_p1"
+                self.assertIn(f"curriculum.replay_schedule_path=results_llm_acg/{prefix}/card/"
+                              f"{prefix}_Ours_LLM_ACG_s42/curriculum_history.jsonl", job["extra"])
 
 
 if __name__ == "__main__":

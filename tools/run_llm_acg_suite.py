@@ -34,8 +34,8 @@ _SUPPLEMENTARY_METHODS = (
     ("B5_PLR_fair", _ACG_CONFIG, "plr_only", True, False),
 )
 _DEFAULT_REPLAY_SCHEDULE = (
-    "results_llm_acg/llm_acg_5v5_sparse_p1/card/"
-    "llm_acg_5v5_sparse_p1_Ours_LLM_ACG_s42/curriculum_history.jsonl"
+    "results_llm_acg/llm_acg_{map_name}_sparse_p1/card/"
+    "llm_acg_{map_name}_sparse_p1_Ours_LLM_ACG_s42/curriculum_history.jsonl"
 )
 
 
@@ -74,10 +74,12 @@ def build_suite_jobs(*, methods=None, map_name="5v5", reward_profile="sparse", p
         f"local_results_path={root}",
         *protocol_args,
     ]
+    replay_schedule = replay_schedule or _DEFAULT_REPLAY_SCHEDULE.format(map_name=map_name)
     method_args = {
         "Abl_OpenLoop_Replay": (
-            f"curriculum.replay_schedule_path={replay_schedule or _DEFAULT_REPLAY_SCHEDULE}",
+            f"curriculum.replay_schedule_path={replay_schedule}",
         ),
+        "Abl_Rule_Scheduler": ("curriculum.lock_default_bands=True",),
         "B5_UDR_fair": ("curriculum.lock_default_bands=True", "curriculum.udr_use_anchor=True"),
         "B5_PLR_fair": ("curriculum.lock_default_bands=True",),
     }

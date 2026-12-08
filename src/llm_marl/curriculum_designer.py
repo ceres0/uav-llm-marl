@@ -16,6 +16,8 @@ from envs.maca_scenario import (
     ScenarioSpec,
     clamp_train_scenario,
     coerce_scenario_spec,
+    get_map_profile,
+    normalize_map_name,
     validate_physical,
 )
 from .llm_client import CardLLMError, OpenAICompatibleLLMClient, extract_json_payload
@@ -127,7 +129,8 @@ class CurriculumEntry:
         return asdict(self)
 
     def to_scenario_spec(self, rng: random.Random, opponent_spec: str, *,
-                         n_side1_fighters: int = 5, n_side2_fighters: int = 5) -> ScenarioSpec:
+                         n_side1_fighters: int = 5, n_side2_fighters: int = 5,
+                         n_side1_detectors: int = 0, n_side2_detectors: int = 0) -> ScenarioSpec:
         params = self.arena_params()
         probability = params.pop("random_pos_prob")
         return ScenarioSpec(
@@ -137,6 +140,8 @@ class CurriculumEntry:
             opponent_spec=opponent_spec or self.opponent_spec or _TRAIN_RULES[0],
             n_side1_fighters=n_side1_fighters,
             n_side2_fighters=n_side2_fighters,
+            n_side1_detectors=n_side1_detectors,
+            n_side2_detectors=n_side2_detectors,
         )
 
 
@@ -197,7 +202,8 @@ def _clip(value, low, high):
     return min(high, max(low, value))
 
 
-def _project(entry: CurriculumEntry, limits: dict) -> tuple[CurriculumEntry, dict[str, tuple]]:
+def _project(entry: CurriculumEntry, limits: dict, *,
+             map_name: str = "5v5") -> tuple[CurriculumEntry, dict[str, tuple]]:
     before = entry.arena_params()
     values = {}
     for name, value in before.items():
@@ -208,7 +214,7 @@ def _project(entry: CurriculumEntry, limits: dict) -> tuple[CurriculumEntry, dic
         else:
             values[name] = math.floor(clipped + 0.5)
     probability = values.pop("random_pos_prob")
-    spec = clamp_train_scenario(ScenarioSpec(entry.entry_id, **values))
+    spec = clamp_train_scenario(ScenarioSpec(entry.entry_id, **values), map_name=map_name)
     for name in values:
         # The train clamp snaps size to a 10-unit grid. Keep that grid inside the trust region.
         values[name] = _clip(getattr(spec, name), *limits[name])
@@ -219,24 +225,25 @@ def _project(entry: CurriculumEntry, limits: dict) -> tuple[CurriculumEntry, dic
     return replace(entry, **values), changes
 
 
-def _train_limits() -> dict:
-    return {name: TRAIN_BOUNDS[bound] for name, bound in _BOUND_KEYS.items()}
+def _train_limits(bounds=TRAIN_BOUNDS) -> dict:
+    return {name: bounds[bound] for name, bound in _BOUND_KEYS.items()}
 
 
-def _trust_limits(frontier_lo, frontier_hi, max_delta, train_limits=None) -> dict:
+def _trust_limits(frontier_lo, frontier_hi, max_delta, train_limits=None, *,
+                  source=_SOURCE, size_step=TRAIN_BOUNDS["size_step"]) -> dict:
     if frontier_hi is None:
         frontier_hi = frontier_lo
     limits = dict(train_limits) if train_limits is not None else _train_limits()
     deltas = {**CurriculumConfig()._max_delta(), **(max_delta or {})}
     for name, (train_lo, train_hi) in limits.items():
-        baseline = getattr(_SOURCE, name)
+        baseline = getattr(source, name)
         lo = _clip(frontier_lo.get(name, baseline) - deltas[name], train_lo, train_hi)
         hi = _clip(frontier_hi.get(name, baseline) + deltas[name], train_lo, train_hi)
         if name == "random_pos_prob":
             limits[name] = (math.ceil(round(lo * 1000, 9)) / 1000,
                             math.floor(round(hi * 1000, 9)) / 1000)
         else:
-            step = TRAIN_BOUNDS["size_step"] if _BOUND_KEYS[name] == "size" else 1
+            step = size_step if _BOUND_KEYS[name] == "size" else 1
             limits[name] = (math.ceil(lo / step) * step, math.floor(hi / step) * step)
     return limits
 
@@ -266,7 +273,9 @@ class _EpisodeWindow:
 
 class CurriculumDesigner:
     def __init__(self, config: CurriculumConfig | dict, *, output_dir: str | None = None,
-                 seed: int = 0, n_side1_fighters: int = 5, n_side2_fighters: int = 5,
+                 seed: int = 0, map_name: str = "5v5",
+                 n_side1_fighters: int | None = None, n_side2_fighters: int | None = None,
+                 n_side1_detectors: int | None = None, n_side2_detectors: int | None = None,
                  default_opponents: list[str] | tuple[str, ...] | None = None, llm_client=None,
                  max_radar_band: int | None = None, max_band: int | None = None):
         self.config = config if isinstance(config, CurriculumConfig) else CurriculumConfig.from_dict(config)
@@ -275,8 +284,21 @@ class CurriculumDesigner:
         self.mode = self.config.mode if self.config.enabled else "off"
         self.rng = random.Random(seed)
         self.output_dir = Path(output_dir) if output_dir else None
-        self._fighter_counts = dict(n_side1_fighters=n_side1_fighters, n_side2_fighters=n_side2_fighters)
-        self._bounds = _train_limits()
+        self._map_name = normalize_map_name(map_name)
+        self._profile = get_map_profile(self._map_name)
+        source = self._profile["source"]
+        self._source = CurriculumEntry(
+            "source", random_pos_prob=float(source["random_pos"]),
+            **{name: source[name] for name in _BOUND_KEYS if name in source},
+        )
+        counts = dict(n_side1_fighters=n_side1_fighters, n_side2_fighters=n_side2_fighters,
+                      n_side1_detectors=n_side1_detectors, n_side2_detectors=n_side2_detectors)
+        self._unit_counts = {name: source[name] if value is None else value for name, value in counts.items()}
+        if self.config.trust_region_size_delta == CurriculumConfig.trust_region_size_delta:
+            size_delta = self._profile["trust_region_size_delta"]
+            if size_delta != self.config.trust_region_size_delta:
+                self.config = replace(self.config, trust_region_size_delta=size_delta)
+        self._bounds = _train_limits(self._profile["train_bounds"])
         band_dims = ("ally_r_band", "enemy_r_band")
         if max_band is not None:
             band_dims += ("ally_j_band", "enemy_j_band")
@@ -287,7 +309,7 @@ class CurriculumDesigner:
                 self._bounds[name] = (low, min(high, band_cap))
         if self.config.lock_default_bands:
             for name in ("ally_r_band", "enemy_r_band", "ally_j_band", "enemy_j_band"):
-                default = _clip(getattr(_SOURCE, name), *self._bounds[name])
+                default = _clip(getattr(self._source, name), *self._bounds[name])
                 self._bounds[name] = (default, default)
         self._available_opponents = tuple(filter(_allowed_opponent, default_opponents or _TRAIN_RULES)) or _TRAIN_RULES
         self._opp_to_anon = {}
@@ -301,8 +323,8 @@ class CurriculumDesigner:
         self._paused_for_collapse = False
         self._test_source_winrate = None
         self._last_update_t_env = -1
-        self.frontier_lo = _SOURCE.arena_params()
-        self.frontier_hi = _SOURCE.arena_params()
+        self.frontier_lo = self._source.arena_params()
+        self.frontier_hi = self._source.arena_params()
         self.plr_pool = {}
         self.llm_frontier = {}
         self._entry_serial = count(1)
@@ -384,12 +406,15 @@ class CurriculumDesigner:
             if name == "random_pos_prob":
                 values[name] = self.rng.uniform(low, high)
             else:
-                step = TRAIN_BOUNDS["size_step"] if _BOUND_KEYS[name] == "size" else 1
+                step = self._profile["train_bounds"]["size_step"] if _BOUND_KEYS[name] == "size" else 1
                 values[name] = self.rng.randrange(low, high + 1, step)
         return CurriculumEntry(entry_id, **values, **metadata)
 
     def _trust_limits(self):
-        return _trust_limits(self.frontier_lo, self.frontier_hi, self.config._max_delta(), self._bounds)
+        return _trust_limits(
+            self.frontier_lo, self.frontier_hi, self.config._max_delta(), self._bounds,
+            source=self._source, size_step=self._profile["train_bounds"]["size_step"],
+        )
 
     def _random_proposals(self, t_env, number):
         limits = self._trust_limits()
@@ -400,8 +425,8 @@ class CurriculumDesigner:
         ]
 
     def _project_proposal(self, entry, limits):
-        entry, clips = _project(entry, limits)
-        validate_physical(entry.to_scenario_spec(self.rng, entry.opponent_spec, **self._fighter_counts))
+        entry, clips = _project(entry, limits, map_name=self._map_name)
+        validate_physical(entry.to_scenario_spec(self.rng, entry.opponent_spec, **self._unit_counts))
         return entry, clips
 
     def _replay_proposals(self, t_env, proposal_limit):
@@ -409,7 +434,8 @@ class CurriculumDesigner:
         self._replay_round_idx += 1
         entries, clips = [], {}
         for proposal in raw_round[:proposal_limit]:
-            params = {name: proposal[name] for name in _BOUND_KEYS if name in proposal}
+            params = self._source.arena_params()
+            params.update({name: proposal[name] for name in _BOUND_KEYS if name in proposal})
             opponent = proposal.get("opponent_spec", "")
             rationale = proposal.get("rationale", "")
             entry = CurriculumEntry(
@@ -426,24 +452,40 @@ class CurriculumDesigner:
     def _rule_proposals(self, t_env, proposal_limit):
         k = self._rule_round_idx
         limits = self._trust_limits()
+        lo, hi = self._bounds["size_x"]
+        src = self._source.size_x
+        step = self._profile["train_bounds"]["size_step"]
+
+        def snap(value):
+            return int(round(value / step) * step)
+
+        mid_lo = snap(src - (src - lo) * 2 / 3)
+        mid_hi = snap(src + (hi - src) * 2 / 3)
+        mild_hi = snap(src + (hi - src) / 3)
+        speed = self._source.ally_speed
+        speed_hi = self._bounds["enemy_speed"][1]
+        ally_speed, enemy_speed = (speed - 1, speed) if speed >= 3 else (speed, min(speed_hi, speed + 1))
         rpos = round(min(0.65, 0.25 + 0.04 * k), 3)
         rpos_alt = round(max(0.0, rpos - 0.05), 3)
         shapes = (
-            ((950, 950, rpos), (650, 650, rpos_alt)),
-            ((950, 650, rpos), (650, 950, rpos_alt)),
-            ((900, 900, rpos), (700, 700, rpos_alt)),
-            ((900, 700, rpos), (700, 900, rpos_alt)),
+            ((hi, hi, rpos), (lo, lo, rpos_alt)),
+            ((hi, lo, rpos), (lo, hi, rpos_alt)),
+            ((mid_hi, mid_hi, rpos), (mid_lo, mid_lo, rpos_alt)),
+            ((mid_hi, mid_lo, rpos), (mid_lo, mid_hi, rpos_alt)),
         )[k % 4]
         combat = (
-            dict(size_x=900, size_y=700, random_pos_prob=rpos, ally_s_missile=5),
-            dict(size_x=800, size_y=800, random_pos_prob=rpos_alt, ally_speed=2, enemy_speed=3),
-            dict(size_x=700, size_y=900, random_pos_prob=rpos, ally_l_missile=1, enemy_l_missile=2),
-            dict(size_x=850, size_y=850, random_pos_prob=rpos_alt, ally_l_missile=2, enemy_l_missile=3),
+            dict(size_x=mid_hi, size_y=mid_lo, random_pos_prob=rpos,
+                 ally_s_missile=self._source.ally_s_missile + 1),
+            dict(size_x=src, size_y=src, random_pos_prob=rpos_alt, ally_speed=ally_speed, enemy_speed=enemy_speed),
+            dict(size_x=mid_lo, size_y=mid_hi, random_pos_prob=rpos,
+                 ally_l_missile=self._source.ally_l_missile - 1),
+            dict(size_x=mild_hi, size_y=mild_hi, random_pos_prob=rpos_alt,
+                 enemy_l_missile=self._source.enemy_l_missile + 1),
         )[k % 4]
         proposals = [dict(size_x=x, size_y=y, random_pos_prob=p) for x, y, p in shapes] + [combat]
         entries, clips = [], {}
         for params in proposals[:proposal_limit]:
-            entry = CurriculumEntry(f"rule_{next(self._entry_serial)}", **params,
+            entry = CurriculumEntry(f"rule_{next(self._entry_serial)}", **{**self._source.arena_params(), **params},
                                     source="rule_sched", created_t_env=t_env)
             entry, clipped = self._project_proposal(entry, limits)
             entries.append(entry)
@@ -465,12 +507,12 @@ class CurriculumDesigner:
 
     def _sample_entries(self, opponents, t_env, active):
         if not active:
-            return [_SOURCE] * len(opponents)
+            return [self._source] * len(opponents)
         if self.mode == "udr":
             if self.config.udr_use_anchor:
                 anchor_weight = _clip(self.config.anchor_weight, 0.0, 1.0)
                 return [
-                    _SOURCE if self.rng.random() < anchor_weight
+                    self._source if self.rng.random() < anchor_weight
                     else self._random_entry("udr", self._bounds, source="plr_rand")
                     for _ in opponents
                 ]
@@ -480,12 +522,12 @@ class CurriculumDesigner:
         plr = [entry for entry in self.plr_pool.values() if not entry.opponent_spec or entry.opponent_spec in available]
         llm = [entry for entry in self.llm_frontier.values() if not entry.opponent_spec or entry.opponent_spec in available]
         if self.mode == "llm_raw":
-            return [self.rng.choice(llm) if llm else _SOURCE for _ in opponents]
+            return [self.rng.choice(llm) if llm else self._source for _ in opponents]
         if not plr and self.mode == "plr_only" and self.config.max_pool_size > 0:
             plr = self._random_proposals(t_env, 1)
             self._add_entries(self.plr_pool, plr)
         if not plr and not llm:
-            return [_SOURCE] * len(opponents)
+            return [self._source] * len(opponents)
 
         anchor_weight = _clip(self.config.anchor_weight, 0.0, 1.0)
         llm_share = float(bool(llm))
@@ -496,7 +538,7 @@ class CurriculumDesigner:
         for opponent in opponents:
             draw = self.rng.random()
             if draw < anchor_weight:
-                entries.append(_SOURCE)
+                entries.append(self._source)
             else:
                 plr_cutoff = 1.0 - (1.0 - anchor_weight) * llm_share
                 pool = plr if draw < plr_cutoff else llm
@@ -527,9 +569,9 @@ class CurriculumDesigner:
         entries = self._sample_entries(opponents, t_env, active)
         batch = []
         for entry, opponent in zip(entries, opponents):
-            if entry is not _SOURCE and opponent not in self._available_opponents:
+            if entry is not self._source and opponent not in self._available_opponents:
                 opponent = self.rng.choice(self._available_opponents)
-            batch.append(entry.to_scenario_spec(self.rng, entry.opponent_spec or opponent, **self._fighter_counts))
+            batch.append(entry.to_scenario_spec(self.rng, entry.opponent_spec or opponent, **self._unit_counts))
         self._recent_sampled.extend(batch)
         return batch
 
@@ -614,10 +656,10 @@ class CurriculumDesigner:
                     self.reverts_count += 1
                     halfstep, _ = _project(CurriculumEntry(
                         f"revert_{next(self._entry_serial)}",
-                        **{name: (getattr(_SOURCE, name) + value) / 2 for name, value in params.items()},
+                        **{name: (getattr(self._source, name) + value) / 2 for name, value in params.items()},
                         opponent_spec=entry.opponent_spec, source="revert_halfstep", created_t_env=t_env,
                         rationale="Reduced the arena shift after a below-ZPD win rate.",
-                    ), self._bounds)
+                    ), self._bounds, map_name=self._map_name)
                     reverts.append(halfstep)
                     self.reverts_history.append({
                         "t_env": t_env,
@@ -719,7 +761,7 @@ class CurriculumDesigner:
             'Keep each "rationale" to at most 25 words.'
         )
         intervals = self._bounds if self.mode == "llm_raw" else self._trust_limits()
-        source_defaults = _SOURCE.arena_params()
+        source_defaults = self._source.arena_params()
         unexplored_coverage = {}
         for name in _BOUND_KEYS:
             train_lo, train_hi = self._bounds[name]
@@ -781,7 +823,8 @@ class CurriculumDesigner:
         def signature(entry):
             return (tuple(sorted(entry.arena_params().items())), entry.opponent_spec)
 
-        source_signature = signature(_SOURCE)
+        source_defaults = self._source.arena_params()
+        source_signature = signature(self._source)
         seen = set()
         entries, clips = [], {}
         limits = self._bounds if self.mode == "llm_raw" else self._trust_limits()
@@ -798,7 +841,7 @@ class CurriculumDesigner:
             if not values and not opponent:
                 continue
             rationale = proposal.get("rationale", "")
-            entry = CurriculumEntry(f"llm_{next(self._entry_serial)}", **values,
+            entry = CurriculumEntry(f"llm_{next(self._entry_serial)}", **{**source_defaults, **values},
                                     opponent_spec=opponent, source="llm", created_t_env=t_env,
                                     rationale=rationale if isinstance(rationale, str) else "")
             entry, clipped = self._project_proposal(entry, limits)
@@ -912,7 +955,7 @@ class CurriculumDesigner:
         return summary
 
     def get_telemetry(self, t_env: int) -> dict[str, float]:
-        recent = self._recent_sampled or [ScenarioSpec("source")]
+        recent = self._recent_sampled or [ScenarioSpec("source", **self._profile["source"])]
         return {
             "curr/active": float(self.is_active(t_env, test_source_winrate=self._test_source_winrate)),
             "curr/pool_size": float(len(self.plr_pool) + len(self.llm_frontier)),
